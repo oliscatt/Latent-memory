@@ -343,7 +343,7 @@ class AdminAPI:
     def thread(self, q):
         n = _int(q, "n", 1, 1, MAX_RECALL_DAYS)
         allt = self.server.thread_store.all()
-        allt = sorted(allt, key=lambda t: (t.window, t.ended_at))[-n:]
+        allt = sorted(allt, key=lambda t: (t.ended_at, t.window))[-n:]
         t = self.server.thread_store.latest()
         return {"thread": asdict(t) if t else None, "items": [asdict(x) for x in allt]}
 

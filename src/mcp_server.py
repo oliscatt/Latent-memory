@@ -1838,12 +1838,45 @@ class MemoryServer:
             return result + " factsStatus=not_saved（没有语料目录，事实无处可落）。" + hint
         from passive_facts import append_facts
         local_date = self.time_context.local_date(now if now is not None else time.time())
+        facts = self._default_event_dates(facts, args.get("window"), local_date)
         side = os.environ.get("LATENT_FACTS_SIDE") or "local"
         try:
             n = append_facts(root, side, local_date, found.group(1), facts)
         except (ValueError, OSError) as e:
             return result + f" factsStatus=failed：{e}（正文已保存，事实可用同一批内容重试）。" + hint
         return result + f" factsStatus=saved（{n} 条进事实库）。" + hint
+
+    def _default_event_dates(self, facts, window, local_date):
+        """重读旧窗口补写事实时，没写 event_date 的事实默认记成那个窗口文件的日期，不记成今天。
+
+        2026.11.30（丁安体检第 3 条）：写回不填 event_date 就以写入当天顶上，重读旧窗口时
+        事实日期全成了重读那天。只在显式指定 window、且该窗口文件日期不是今天时才补；
+        自己写了 event_date 的不动；找不到窗口文件就原样返回。"""
+        if window is None or not isinstance(facts, list):
+            return facts
+        try:
+            number = int(window)
+            timeline = Path(self.write_dir) if self.write_dir is not None \
+                else Path(self.corpus_dir) / "timeline"
+            files = sorted(timeline.glob(f"window_{number:02d}_*.md"))
+        except (TypeError, ValueError, OSError):
+            return facts
+        found_day = None
+        for path in files:
+            m = re.match(r"window_\d+_(\d{4}-\d{2}-\d{2})", path.name)
+            if m:
+                found_day = m.group(1)
+                break
+        if not found_day or found_day == local_date:
+            return facts
+        out = []
+        for item in facts:
+            if isinstance(item, str):
+                item = {"fact": item}
+            if isinstance(item, dict) and item.get("event_date") is None:
+                item = dict(item, event_date=found_day)
+            out.append(item)
+        return out
 
     def _supersede_hint(self, record_id, now=None):
         """写入端旧记录提示（#45 第 2 步）：拿新记录现成的向量和现行、不是同一天的 timeline 记录比，分得开才提。
@@ -3841,7 +3874,7 @@ def diagnose(corpus_dir, threads_path=None, embed=False, time_context=None,
                 add(FAIL, "会话线索", f"{tp} 读不出来：{e}")
                 threads = None
             if threads is not None:
-                latest = max(threads, key=lambda t: (t.window, t.ended_at)) if threads else None
+                latest = max(threads, key=lambda t: (t.ended_at, t.window)) if threads else None
                 add(OK, "会话线索", f"{tp}：{len(threads)} 条"
                                     + (f"，最新是第 {latest.window} 个窗口" if latest else ""))
                 if latest and latest.open_loops:

@@ -142,9 +142,14 @@ class ThreadStore:
         return out
 
     def latest(self):
-        """最近一条——按窗口号取，不是按写入顺序：补写旧窗口的收尾不该顶掉新窗口。"""
+        """最近一条——按写入时刻（ended_at）取，同刻再看窗口号。
+
+        2026.11.30 改：原先按窗口号取，手写检查点用窗口文件号、自动写的（forge 裁剪）用裁剪次数，
+        两套号比大小，自动写的永远轮不上，开场就挑错了「上次聊到哪」。窗口号只在写入时刻相同时
+        当决胜条件。代价：补写旧窗口的收尾也会成为最新——补写请用 ended_at 之外的手段标注，
+        或补写后再写一条当前窗口的收尾。"""
         threads = self.all()
-        return max(threads, key=lambda t: (t.window, t.ended_at)) if threads else None
+        return max(threads, key=lambda t: (t.ended_at, t.window)) if threads else None
 
 
 def format_thread_block(thread: Thread, now=None, time_context=None):
@@ -250,15 +255,18 @@ def _selftest():
             store.append(th)
             store.append(auto)
             got = store.latest()
-            assert got.window == 13 and got.source == "auto", "latest 取窗口号最大的那条"
+            assert got.window == 13 and got.source == "auto", "latest 取写入时刻最晚的那条（同刻按窗口号）"
             assert len(store.all()) == 2
             assert isinstance(store.all()[0].topics, tuple), "读回来 topics 仍是 tuple"
 
-    # 7. latest 按窗口号取，不按写入顺序——补写旧窗口的收尾不该顶掉新窗口
+    # 7. latest 按写入时刻取：两套编号（手写窗口文件号 / 自动写裁剪次数）混着也挑得对
     store2 = ThreadStore()
-    store2.append(close_thread(20, t0, t0 + 60, (), "新窗口"))
-    store2.append(close_thread(5, t0, t0 + 60, (), "补写的旧窗口"))
-    assert store2.latest().window == 20, "补写旧窗口不该顶掉新窗口"
+    store2.append(close_thread(20, t0, t0 + 60, (), "手写，窗口号 20"))
+    store2.append(close_thread(3, t0 + 100, t0 + 200, (), "后来自动写的，裁剪次数 3"))
+    assert store2.latest().window == 3, "自动写的更晚，该被取到，不被大窗口号压住"
+    store2.append(close_thread(21, t0 + 300, t0 + 300, (), "同刻"))
+    store2.append(close_thread(9, t0 + 300, t0 + 300, (), "同刻小号"))
+    assert store2.latest().window == 21, "写入时刻相同，才按窗口号决胜"
 
     print("selftest ok（8项断言：状态必填 / 窗口号 / 兜底标注 / 注入日期 / 注入日期按所有者时区 / 存取 / latest 语义）")
 
