@@ -1856,16 +1856,27 @@ class MemoryServer:
             return facts
         try:
             number = int(window)
-            timeline = Path(self.write_dir) if self.write_dir is not None \
-                else Path(self.corpus_dir) / "timeline"
-            files = sorted(timeline.glob(f"window_{number:02d}_*.md"))
-        except (TypeError, ValueError, OSError):
+        except (TypeError, ValueError):
             return facts
+        # 写入目录优先，再看整个语料目录（导入的旧窗口在 corpus 的别的 timeline 里，
+        # 文件名补零位数不同，如 window_071_…）；只借日期，不往那里写。
+        roots = []
+        if self.write_dir is not None:
+            roots.append(Path(self.write_dir))
+        if self.corpus_dir is not None:
+            roots.append(Path(self.corpus_dir))
         found_day = None
-        for path in files:
-            m = re.match(r"window_\d+_(\d{4}-\d{2}-\d{2})", path.name)
-            if m:
-                found_day = m.group(1)
+        for root_dir in roots:
+            try:
+                paths = sorted(root_dir.rglob("window_*.md"))
+            except OSError:
+                continue
+            for path in paths:
+                m = re.match(r"window_0*(\d+)_(\d{4}-\d{2}-\d{2})", path.name)
+                if m and int(m.group(1)) == number:
+                    found_day = m.group(2)
+                    break
+            if found_day:
                 break
         if not found_day or found_day == local_date:
             return facts
