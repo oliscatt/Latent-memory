@@ -1865,7 +1865,9 @@ class MemoryServer:
             roots.append(Path(self.write_dir))
         if self.corpus_dir is not None:
             roots.append(Path(self.corpus_dir))
-        found_day = None
+        # 不能找到第一个就停：latent_append 先落正文再拆事实，传 window 时写入目录里已经新建了
+        # 一个今天日期的同号文件。把同号的收齐，取日期最早的——导入的真实窗口日期压得过它。
+        days = []
         for root_dir in roots:
             try:
                 paths = sorted(root_dir.rglob("window_*.md"))
@@ -1874,10 +1876,8 @@ class MemoryServer:
             for path in paths:
                 m = re.match(r"window_0*(\d+)_(\d{4}-\d{2}-\d{2})", path.name)
                 if m and int(m.group(1)) == number:
-                    found_day = m.group(2)
-                    break
-            if found_day:
-                break
+                    days.append(m.group(2))
+        found_day = min(days) if days else None
         if not found_day or found_day == local_date:
             return facts
         out = []
