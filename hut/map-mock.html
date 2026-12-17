@@ -366,9 +366,15 @@ function select(i, from){
 }
 
 /* ---------- 拔旗：按住往上拔，越拔越紧；拔过一截就"啵"地出来，倒在洞边上等 TA 点头 ---------- */
+/* 拔过的旗记在这台设备上（按未解决的编号），下次进来还倒着；TA 真收了，清单里那条没了，记号也就跟着没了。
+   拔的那一下同时给 TA 贴一张便条，TA 下次开窗能看到 */
+const PK = 'hut-map-pulled';
+const pulledIds = (() => { try { return new Set(JSON.parse(localStorage.getItem(PK) || '[]')); } catch (e) { return new Set(); } })();
+const savePulled = () => { try { localStorage.setItem(PK, JSON.stringify([...pulledIds])); } catch (e) {} };
 function pull(i){
   const m = ITEMS[i], f = flagsEl.querySelector(`.flag[data-i="${i}"]`); if (!f || m.pulled) return;
   m.pulled = true;
+  if (m.id && !pulledIds.has(m.id)){ pulledIds.add(m.id); savePulled(); hut.api('/notes', {text:`这件我觉得可以收起来了：${m.t}${m.q && m.q !== m.t ? '——' + m.q : ''}`.slice(0, 480)}); }
   const lift = f.querySelector('.lift');
   const done = () => { lift.style.transform = ''; f.classList.add('pulled'); ov.querySelector(`[data-h="${i}"]`)?.classList.add('on'); list(); select(i, 'pull'); };
   if (RM){ done(); return; }
@@ -379,7 +385,7 @@ function pull(i){
 }
 function plant(i){
   const m = ITEMS[i], f = flagsEl.querySelector(`.flag[data-i="${i}"]`); if (!f || !m.pulled) return;
-  m.pulled = false; f.classList.remove('pulled'); ov.querySelector(`[data-h="${i}"]`)?.classList.remove('on');
+  m.pulled = false; if (m.id && pulledIds.delete(m.id)) savePulled(); f.classList.remove('pulled'); ov.querySelector(`[data-h="${i}"]`)?.classList.remove('on');
   if (!RM) f.querySelector('.lift').animate([{transform:'translateY(-26px) scale(1.24)', opacity:.4}, {transform:'translateY(2px) scale(1.24)', opacity:1, offset:.6}, {transform:'scale(1.24)'}], {duration:480, easing:'cubic-bezier(.4,0,.6,1)'});
   list(); select(i, 'pull');
 }
@@ -479,8 +485,11 @@ hut.api('/unresolved').then(r => {
   if (last) TODAY.setTime(new Date(last + 'T12:00:00').getTime());
   ITEMS.splice(0, ITEMS.length, ...r.items.map((x, i) => {
     const [t, q] = splitSum(x.summary), o = x.initialDate || last, u = x.updatedDate || o, idle = days(u);
-    return {t, q, o, u, w:x.window || 0, i, age:days(o), idle, col:idle >= 4 ? 'red' : idle >= 2 ? 'blue' : 'green', pulled:false};
+    return {t, q, o, u, w:x.window || 0, i, id:x.id, age:days(o), idle, col:idle >= 4 ? 'red' : idle >= 2 ? 'blue' : 'green', pulled:pulledIds.has(x.id)};
   }));
+  /* 清单里已经没有的编号（TA 收掉了）不再记着 */
+  const live = new Set(r.items.map(x => x.id)); let gone = false;
+  pulledIds.forEach(id => { if (!live.has(id)){ pulledIds.delete(id); gone = true; } }); if (gone) savePulled();
   sel = -1; list(); layout();
 });
 /* 内页高度变了、顶边挪了，旗也跟着重新排 */

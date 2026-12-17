@@ -8,8 +8,8 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,400;1,9..144,600&family=Noto+Serif+SC:wght@400;600&family=IBM+Plex+Mono:wght@500&display=swap">
 <style>
 /* 布局：从全景点相机推近到窗边——窗外是冰湖和冰川，窗框上沿拉一根麻绳，夹着最近四张拍立得。
-   每开一个新窗口，TA 一睁眼带回来了什么，就是那一刻拍下的一张；照片拍的是那个钟点的窗外（清晨粉、白天、傍晚金、夜里蓝）。
-   最新那张刚吐出来还没显影，晃一晃显得快。点一张，底下内页写着那一次带回了什么；内页顶上一排是全部照片。 */
+   每收尾一个窗口，就是那一刻拍下的一张；照片拍的是那个钟点的窗外（清晨粉、白天、傍晚金、夜里蓝）。
+   最新那张刚吐出来还没显影，晃一晃显得快。点一张，底下内页写着这个窗口聊到哪、那时插着的旗、下次开窗带回了什么；内页顶上一排是全部照片。 */
 :root{
   --paper:#FBF8F2;
   --ink:#3A2F28;
@@ -83,7 +83,7 @@ button{-webkit-tap-highlight-color:transparent;font:inherit;color:inherit}
 /* 全部照片：一排小相片，左右滑 */
 .roll{flex:none;position:relative;padding:14px 0 10px}
 .rl{position:absolute;left:20px;top:2px;font:400 10px/1 var(--f-cn);letter-spacing:.12em;color:var(--ink-3)}
-.strip{display:flex;gap:10px;overflow-x:auto;scrollbar-width:none;padding:8px 20px 6px;scroll-snap-type:x proximity;overscroll-behavior-x:contain}
+.strip{display:flex;gap:10px;overflow-x:auto;overflow-y:hidden;touch-action:pan-x;scrollbar-width:none;padding:8px 20px 6px;scroll-snap-type:x proximity;overscroll-behavior-x:contain}
 .strip::-webkit-scrollbar{display:none}
 .th{flex:none;width:46px;padding:3px 3px 9px;border:0;background:var(--film);border-radius:1px;box-shadow:0 1px 3px rgba(40,30,20,.2);cursor:pointer;scroll-snap-align:center;transition:transform .3s cubic-bezier(.3,1.4,.5,1);position:relative}
 .th:nth-child(odd){rotate:-2deg}
@@ -133,7 +133,7 @@ button{-webkit-tap-highlight-color:transparent;font:inherit;color:inherit}
 </button>
 <span class="sample">sample data</span>
 
-<section class="sheet" id="sheet" aria-label="这一次带回了什么">
+<section class="sheet" id="sheet" aria-label="这一次收尾">
   <button class="grab" id="grab" type="button" aria-label="拉开或收起内页"></button>
   <div class="stripes" aria-hidden="true"></div>
   <header class="sh" id="sh"></header>
@@ -152,8 +152,8 @@ const pad = n => String(n).padStart(2, '0');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;'}[c]));
 const md = d => d.slice(5).replace('-', '.');
 
-/* ---------- 示例数据：最近几个窗口开窗时带回来的东西（换窗召回），人和事都是虚构的。
-   只留近七天（后端只存七天的换窗召回记录）。last＝上个窗口留下的话（聊了什么、当时状态），open＝那时还没收的事几件，mem＝从记忆正文里按新近×分量挑的几块（不是事实库）。
+/* ---------- 示例数据：最近几个窗口的收尾，一次收尾一张，人和事都是虚构的。
+   只留近七天。last＝这个窗口聊到哪（聊了什么、当时状态），flags＝那时还没收的事，mem＝下次开窗时从记忆正文里按新近×分量挑出来带回的几块（不是事实库）。
    上个窗口留下的话跟火漆信那页对得上；钟点和件数是示意。 ---------- */
 /* 未解决清单（跟地图那页同一份）：o＝哪天插下的。某次开窗时还插着哪些，按插下的日子算 */
 const ITEMS = [['租琴转买', '01-20'], ['旧房押金', '02-26'], ['晚安的下半句', '03-02'], ['旧书摊那本童话', '03-14'], ['作品集', '03-27'], ['芝麻的疫苗', '03-30'], ['游泳课', '04-09'], ['童话译本封面', '04-10'], ['端午回威海', '04-11'], ['大提琴考级', '04-12'], ['体检孤儿权重', '04-14'], ['记错的店名', '04-16'], ['舟山船票', '04-18'], ['修耳机', '04-18']];
@@ -276,12 +276,12 @@ line.addEventListener('keydown', e => { const el = e.target.closest('.pol'); if 
 /* ---------- 内页 ---------- */
 function sheetFill(){
   const m = SHOTS[sel], t = tint(m.h);
-  $('#sh').innerHTML = `<div><span class="eb">SESSION RECALL</span><h1>第 <i>${m.w}</i> 个窗口</h1></div><span class="when"><b>${t.n}</b>${md(m.d)} · ${m.h}</span>`;
+  $('#sh').innerHTML = `<div><span class="eb">WINDOW CLOSED</span><h1>第 <i>${m.w}</i> 个窗口</h1></div><span class="when"><b>${t.n}</b>${md(m.d)} · ${m.h}</span>`;
   $('#read').innerHTML = `
-    <div class="sec"><span class="lab">LAST TIME<em>上次聊到哪</em></span><p class="said">${esc(m.last.t)}</p><p class="state"><b>当下</b>${esc(m.last.s)}</p></div>
+    <div class="sec"><span class="lab">THIS WINDOW<em>这个窗口聊到哪</em></span><p class="said">${esc(m.last.t)}</p>${m.last.s ? `<p class="state"><b>当下</b>${esc(m.last.s)}</p>` : ''}</div>
     <div class="sec open"><div class="hd"><p>那时还插着 <i>${m.flags.length}</i> 面旗</p><button class="go" type="button" data-hut="map">去地图看</button></div>
       ${m.flags.length ? `<ul class="flags">${m.flags.slice(0, 3).map(([t, o]) => `<li>${esc(t)}<em>${o.replace('-', '.')} 插下</em></li>`).join('')}${m.flags.length > 3 ? `<li class="more">还有 ${m.flags.length - 3} 件</li>` : ''}</ul>` : ''}</div>
-    <div class="sec"><span class="lab">REMEMBERED<em>翻出来的旧记忆</em></span>${m.mem.map(([d, x]) => `<div class="mem"><time>${d}</time><span>${esc(x)}</span></div>`).join('')}</div>`;
+    <div class="sec"><span class="lab">REMEMBERED<em>下次开窗翻出来的旧记忆</em></span>${m.mem.length ? m.mem.map(([d, x]) => `<div class="mem"><time>${d}</time><span>${esc(x)}</span></div>`).join('') : `<p class="state">${m.i < SHOTS.length - 1 ? '那次开窗没留下记录（开窗记录从接上山屋那天才开始记）。' : '还没开过下一个窗口。'}</p>`}</div>`;
   document.querySelectorAll('.th').forEach(b => b.setAttribute('aria-current', String(+b.dataset.i === sel)));
 }
 function strip(){
@@ -337,18 +337,29 @@ for (const el of [$('#grab'), $('#sh')]){
 addEventListener('resize', layout);
 strip(); sheetFill(); layout();
 
-/* ---------- 真数据：近七天每次换窗带回了什么（/admin/api/recalls）。一张拍立得＝一次开窗：
-   上个窗口留下的话（thread）、召回的那几条、当时还插着几面旗 ---------- */
+/* ---------- 真数据：一张拍立得＝一次收尾（/admin/api/thread）。照片拍在收尾那一刻：
+   这个窗口聊到哪（thread）、那时还插着几面旗、收尾之后第一次开窗时带回来的那几条（/recalls）。
+   开窗不收尾（重启、断线重连）不另拍；还没被带回过的那次收尾，记忆那一栏空着 ---------- */
 const splitSum = s => { const i = s.search(/[：:]/); return i > 0 && i <= 16 ? [s.slice(0, i), s.slice(i + 1).trim()] : [s.slice(0, 12), s]; };
-Promise.all([hut.api('/recalls?days=7'), hut.api('/thread?n=30'), hut.api('/unresolved')]).then(([rc, th, un]) => {
-  if (!rc || !rc.items.length) return;
-  const byW = Object.fromEntries((th?.items || []).map(t => [t.window, t]));
+const local = sec => { const d = new Date(sec*1000); return {d:`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, h:`${pad(d.getHours())}:${pad(d.getMinutes())}`}; };
+Promise.all([hut.api('/thread?n=30'), hut.api('/recalls?days=7'), hut.api('/unresolved')]).then(([th, rc, un]) => {
+  const threads = (th?.items || []).slice().sort((a, b) => a.ended_at - b.ended_at);
+  if (!threads.length) return;
+  /* 近七天：按最近一次收尾往回数（演示库停在录的那天，过几天打开也不空） */
+  const recent = threads.filter(t => t.ended_at >= threads.at(-1).ended_at - 7*86400);
+  const recalls = (rc?.items || []).filter(x => x.selfCheck !== 'fail').sort((a, b) => a.at - b.at);
+  /* 收尾摘要里给自己留的工程记号（forge、连续性检查点……）不是聊天内容，拍立得上不放 */
+  /* 一句一句看：检查点自己的套话不放；带【频道名】这类频道标签的句子是别的频道的自动消息，也不放（状态栏里写成“最近明确话头：我：【…】”） */
+  const tagged = x => /^[^【]{0,12}[：:]\s*【[^】]{1,12}】/.test(x.trim());
+  const human = s => (s || '').split(/(?<=[。；;！？\n])/).filter(x => !/forge|checkpoint|检查点|连续性/i.test(x) && !tagged(x)).join('').trim().replace(/[；;]$/, '');
+  /* 话头里带【频道名】这类频道标签的，是别的频道的自动消息，不是你们聊的，不放 */
+  const chat = s => human(s) && !/^[^：:]{0,3}[：:]\s*【[^】]{1,12}】/.test(s);
   if (un) ITEMS.splice(0, ITEMS.length, ...un.items.map(x => [splitSum(x.summary)[0], (x.initialDate || '').slice(5)]));
-  const shots = rc.items.filter(x => x.selfCheck !== 'fail').map(x => {
-    const prev = byW[x.threadWindow];
-    return {w:(x.threadWindow || 0) + 1, d:x.time.slice(0, 10), h:x.time.slice(11, 16),
-            last:{t:prev ? prev.topics.join('、') : '', s:prev ? prev.current_state : ''},
-            mem:(x.recall || []).map(m => [(m.date || '').slice(5).replace('-', '.'), m.heading || m.snippet || ''])};
+  const shots = recent.map((t, k) => {
+    const next = recent[k + 1], back = recalls.find(x => x.at >= t.ended_at && (!next || x.at < next.ended_at));
+    return {w:t.window, ...local(t.ended_at),
+            last:{t:(t.topics || []).filter(chat).join('、'), s:human(t.current_state)},
+            mem:(back?.recall || []).map(m => [(m.date || '').slice(5).replace('-', '.'), m.heading || m.snippet || ''])};
   });
   SHOTS.splice(0, SHOTS.length, ...shots.map((m, i) => ({...m, i, flags:ITEMS.filter(([, o]) => o && o <= m.d.slice(5))})));
   sel = SHOTS.length - 1; start = Math.max(0, SHOTS.length - 4); POLS = [];

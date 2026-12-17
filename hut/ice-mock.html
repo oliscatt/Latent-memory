@@ -389,6 +389,7 @@ function fill(anim){
   $('#read').innerHTML = `<div class="${anim ? 'ink' : ''}"><p class="said">${esc(m.t)}</p>
     <div class="tags"><span>${m.tag === 'work' ? '工作' : '生活'}</span>${m.kind === 'state' ? '<b>当下</b>' : ''}</div>
     <div class="acts"><button class="go" type="button" data-hut="day">回到那一天</button><button class="go dim" type="button" data-hut="wrong">这条记错了</button></div></div>`;
+  $('#read').scrollTop = 0;
 }
 
 $('#read').addEventListener('click', e => {
@@ -446,6 +447,8 @@ hut.api('/facts/random?n=24').then(r => {
   if (!r || r.items.length < 3) return;
   POOL.splice(0, POOL.length, ...r.items.map((f, i) => ({id:'r' + i, d:f.date || '', tag:f.tag, kind:f.kind, t:f.fact})));
   ICES.forEach((o, i) => { o.m = POOL[i]; o.top = floatOf(o.m); o.el.querySelector('.dt').textContent = short(o.m.d); o.el.setAttribute('aria-label', `${short(o.m.d)} 浮上来的一条`); });
+  /* 选中那块的内页和记号也换成真的，不然湖上是真日期、底下还是示例那句 */
+  if (sel){ fill(false); drawMark(); fitSheet(); }
 });
 ICES.forEach(o => render(o, 0));
 sel = first[1]; first[1].el.classList.add('on'); fill(false); drawMark(); fitSheet();

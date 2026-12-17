@@ -557,9 +557,15 @@ function flashMem(j){
   openSheet(true);
   setTimeout(() => { readEl.scrollTo({top: el.offsetTop - 8, behavior: 'smooth'}); el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }, 140);
 }
-const goDay = (k, done) => { const i = days.findIndex(x => x.k === k); if (i >= 0) ax.to(i, null, done); };
+const goDay = (k, done) => {
+  const i = days.findIndex(x => x.k === k);
+  if (i >= 0 && (days[i].has || !REAL)) return ax.to(i, null, done);
+  /* 别的页（浮冰、石堆）点"回到那一天"，那天常在默认五周之外：把那天前后五周再取一段拼进来 */
+  if (!REAL || !/^\d{4}-\d\d-\d\d$/.test(k)) return;
+  hut.api(`/days?to=${k}`).then(r => { if (r) ingest(r, true); const j = days.findIndex(x => x.k === k); if (j >= 0) ax.to(j, null, done); });
+};
 /* 从别的页"回到那一天"过来：小路滚到那一天 */
-hut.onShow(d => { if (d.date) setTimeout(() => goDay(d.date), 350); });
+hut.onShow(d => { if (d.date) setTimeout(() => daysReady.then(() => goDay(d.date)), 350); });
 readEl.addEventListener('click', e => {
   const fx = e.target.closest('.fix');
   if (fx){ const x = days[shownI], r = DAY[x.k].mem[+fx.dataset.j]; hut.go('lock', {quote:r.b, date:x.k, kind:'wrong', recordId:r.id}); return; }
@@ -658,12 +664,13 @@ requestAnimationFrame(() => { layout(); AW = axis.clientWidth; ax.set(ax.pos); }
 
 /* ---------- 真数据：最近五周的记忆正文（/admin/api/days）。索引行进 INDEX，正文块进 MEMORY；
    正文块没写钟点的，在这一天里按先后匀开排声波（钟点只用来摆声波的位置） ---------- */
-hut.api('/days').then(r => {
+function ingest(r, merge){
   if (!r || !Object.keys(r.days).length) return;
+  const shownK = days[shownI]?.k;
   /* 索引层一个文件就是一块：按行拆开，一行一件事（复核那行不算） */
   const idxLines = x => x.text.split('\n').filter(l => /^- \*\*/.test(l) && !/未解决复核/.test(l))
     .map(l => [(l.match(/事件：\*\*\s*(.+?)(?:；|$)/) || [, l.replace(/[*-]/g, '')])[1].trim().slice(0, 30), x.recalls, x.status === 'gone' ? 1 : 0]);
-  Object.keys(DAY).forEach(k => delete DAY[k]);
+  if (!merge) Object.keys(DAY).forEach(k => delete DAY[k]);
   for (const [k, rows] of Object.entries(r.days)){
     const mems = rows.filter(x => x.layer !== 'index'), idxs = rows.filter(x => x.layer === 'index');
     if (!mems.length) continue;
@@ -674,7 +681,7 @@ hut.api('/days').then(r => {
       return {at, b, now:'', wt:x.recalls, gone:x.status === 'gone' ? '撤回了：这段不算数。' : '', id:x.recordId};
     }).sort((a, b) => (a.at < b.at ? -1 : 1));
     const lines = idxs.flatMap(idxLines);
-    const idx = (lines.length ? lines : mems.map(x => [x.title, x.recalls, x.status === 'gone' ? 1 : 0])).map((v, j) => [...v, Math.min(j, mem.length - 1)]);
+    const idx = (lines.length ? lines : mems.map(x => [hut.title(x), x.recalls, x.status === 'gone' ? 1 : 0])).map((v, j) => [...v, Math.min(j, mem.length - 1)]);
     DAY[k] = {idx, mem};
   }
   const ks = Object.keys(DAY).sort();
@@ -687,8 +694,14 @@ hut.api('/days').then(r => {
     days.push({y, m, d, k, has, wd:t.getDay()}); if (has) memIdx.push(days.length - 1);
   }
   YEARS.splice(0, YEARS.length, ...new Set(memIdx.map(i => days[i].y)));
-  buildTrack(); layout(); AW = axis.clientWidth; ax.set(days.length - 1); renderDay(days.length - 1);
-});
+  const keep = merge ? days.findIndex(x => x.k === shownK) : -1;
+  buildTrack(); layout(); AW = axis.clientWidth;
+  if (keep >= 0){ ax.set(keep); renderDay(keep); } else { ax.set(days.length - 1); renderDay(days.length - 1); }
+}
+/* 线上先别把示例摊在纸上（真数据一会儿就到，先露示例就是两份混着看）；拿不到再摆示例 */
+const live = /^https?:$/.test(location.protocol);
+if (live) readEl.innerHTML = '<p class="empty">正在倒带…</p>';
+const daysReady = hut.api('/days').then(r => { ingest(r, false); if (live && !REAL) renderDay(days.length - 1); });
 })();
 </script>
 <script>setTimeout(() => document.querySelector('.sheet')?.classList.add('ready'), 600);</script>

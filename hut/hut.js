@@ -15,11 +15,24 @@
     back(){ if (shell) shell.postMessage({hut:'back'}, '*'); return !!shell; },
     onShow(f){ hooks.push(f); if (pending) f(pending); },
   };
+  /* 露出来了：单独打开时一开始就是；装进全景时，等全景把这一页淡入了才算（护照的章等它再一个个盖） */
+  let seen;
+  window.hut.visible = shell ? new Promise(ok => { seen = ok; }) : Promise.resolve();
   addEventListener('message', e => {
-    if (!shell || e.source !== shell || !e.data || e.data.hut !== 'show') return;
+    if (!shell || e.source !== shell || !e.data) return;
+    if (e.data.hut === 'visible'){ seen(); return; }
+    if (e.data.hut !== 'show') return;
     pending = e.data.data || {};
     hooks.forEach(f => f(pending));
   });
+  /* 备好了：这一页开头要的数据都回来了（或者拿不到、已经退回示例）。全景等到这一声才把近景淡入，
+     线上就不会先露几秒示例再换成真的；页面一个接口都不调，load 完就算备好 */
+  let inflight = 0, ready = false;
+  const settle = () => setTimeout(() => {   // 等页面自己的 .then 把真数据画上再报
+    if (ready || inflight) return; ready = true;
+    if (shell) shell.postMessage({hut:'ready'}, '*');
+  }, 0);
+  addEventListener('load', settle);
   /* 返回箭头：在全景里点它就是退回全景 */
   /* 真数据：同一个 server 挂着 /admin/api（mcp_server --admin-token --ui）就用，拿不到回 null，
      页面接着用自己的示例数据——artifact 里那份原型照样能看。
@@ -37,7 +50,8 @@
     document.head.appendChild(s);
   }));
   /* hut.api(path) 读；hut.api(path, body) 写——页面口子能写的只有贴便条（POST /notes），演示数据下不写 */
-  window.hut.api = async (path, body) => {
+  window.hut.api = (path, body) => { inflight++; return api(path, body).finally(() => { inflight--; settle(); }); };
+  const api = async (path, body) => {
     const d = body === undefined ? await demoData() : null;
     if (d && d[path] !== undefined){
       document.querySelectorAll('.sample').forEach(e => { e.hidden = true; });
@@ -57,11 +71,22 @@
         keySet(key);
         continue;
       }
+      /* 记忆库正忙（落档、建库占着锁）时反代会超时回 5xx：等一下再要一次，别直接退回示例 */
+      if (r.status >= 500 && i === 0){ await new Promise(ok => setTimeout(ok, 1500)); continue; }
       if (!r.ok) return null;
       document.querySelectorAll('.sample').forEach(e => { e.hidden = true; });   // 用的是真数据，"sample data"那行收起来
       return r.json();
     }
     return null;
+  };
+  /* 标题只是日期（"2026-12-12 记"）或带着日期的通用抬头时，一天里好几条长得一样：换成正文第一句 */
+  const DATEY = /\d{4}[-.]\d{1,2}[-.]\d{1,2}/;
+  window.hut.title = x => {
+    const t = (x.title || '').trim();
+    if (t && !DATEY.test(t)) return t;
+    const s = x.text.replace(/^#+ .*$/gm, '').replace(/<!--[\s\S]*?-->/g, '').replace(/[*`>#]/g, '').replace(/^\s*-\s*/gm, '').trim()
+      .replace(DATEY, '').replace(/^[\s·|｜:：-]+/, '').replace(/^\d{1,2}[:：]\d{2}\s*/, '');
+    return (s.split(/[。；！？\n]/)[0] || t).slice(0, 28);
   };
   /* 录屏（?rec）：各页的 "sample data" 都不露——小锁信这一期不接数据，那行原本一直在 */
   try {

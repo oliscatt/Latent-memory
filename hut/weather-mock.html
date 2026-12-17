@@ -447,9 +447,10 @@ $('#backIn').addEventListener('click', e => {
   const b = e.target.closest('.chip'); if (!b) return;
   okOpen = +b.dataset.i === okOpen ? -1 : +b.dataset.i; renderBack();
 });
-function turn(over){
-  if (!RM){ slate.classList.add('turning'); setTimeout(() => slate.classList.remove('turning'), 760); }
-  $('#flip').classList.toggle('over', over);
+function turn(over, quiet){
+  const fl = $('#flip');
+  if (quiet){ fl.style.transition = 'none'; fl.classList.toggle('over', over); void fl.offsetWidth; fl.style.transition = ''; }
+  else { if (!RM){ slate.classList.add('turning'); setTimeout(() => slate.classList.remove('turning'), 760); } fl.classList.toggle('over', over); }
   $('.front').inert = over; $('.back').inert = !over;
 }
 $('.back').inert = true;
@@ -480,12 +481,14 @@ function setOpen(on){
   anim = slate.animate(on
     ? [{transform:far, opacity:.2}, {transform:`${baseT()} rotate(-2.4deg) translateY(-14px)`, opacity:1, offset:.72}, {transform:near, opacity:1}]
     : [{transform:near, opacity:1}, {transform:far, opacity:.1}],
-    {duration:on ? 620 : 420, easing:on ? 'cubic-bezier(.3,.7,.3,1)' : 'cubic-bezier(.5,0,.8,.5)'});
-  anim.onfinish = () => { anim = null; if (!open) slate.classList.add('shut'); };
+    {duration:on ? 620 : 420, easing:on ? 'cubic-bezier(.3,.7,.3,1)' : 'cubic-bezier(.5,0,.8,.5)', fill:'forwards'});
+  /* 停在最后一帧，等藏好了再撤掉动画：不然收完那一帧会先弹回原样闪一下 */
+  const a = anim;
+  a.onfinish = () => { if (anim === a) anim = null; if (!open){ slate.classList.add('shut'); turn(false, true); } a.cancel(); };
   if (on) syncMark(true);
 }
 $('#boardHot').addEventListener('click', e => { e.stopPropagation(); setOpen(!open); });
-$('#view').addEventListener('click', () => { if (open){ turn(false); setOpen(false); } });
+$('#view').addEventListener('click', () => { if (open) setOpen(false); });   // 背面朝上也直接收，收好了再悄悄翻回正面
 
 /* ---------- 记号：气压表——老气压表上的 STORMY · CHANGE · FAIR，指针指着这次体检 ---------- */
 function renderMark(){

@@ -289,7 +289,8 @@ TOOLS = [
                                    "不要只写动作：以后被问「当时为什么」，靠的就是这一句。",
                     "items": {"type": "object", "properties": {
                         "fact": {"type": "string", "description": "一句话，8–120 字（按字符数算，一个汉字算一个）"},
-                        "tag": {"type": "string", "enum": ["life", "work", "meta"]},
+                        "tag": {"type": "string", "enum": ["life", "work", "meta"],
+                                "description": "life＝生活、感情、约定、决定、认错和纠正、彼此怎么相处（默认）；work＝对方在做的具体项目工作；meta＝只限记忆系统本身怎么运转、测试和评测，不会被自动浮现。你们之间定下的约定、结论、谁纠正了谁，哪怕提到记忆或窗口，也填 life。拿不准填 life"},
                         "kind": {"type": "string", "enum": ["event", "state"],
                                  "description": "event＝那天发生了什么；state＝现在是什么状态、以后可能变"},
                         "event_date": {"type": "string", "description": "YYYY-MM-DD，拿不准就省略"},
@@ -581,7 +582,8 @@ FACT_BACKFILL_TOOL_SCHEMA = {
                     "block": {"type": "string"},
                     "facts": {"type": "array", "items": {"type": "object", "properties": {
                         "fact": {"type": "string", "description": "一句话，8–120 字（按字符数算，一个汉字算一个）"},
-                        "tag": {"type": "string", "enum": ["life", "work", "meta"]},
+                        "tag": {"type": "string", "enum": ["life", "work", "meta"],
+                                "description": "life＝生活、感情、约定、决定、认错和纠正、彼此怎么相处（默认）；work＝对方在做的具体项目工作；meta＝只限记忆系统本身怎么运转、测试和评测，不会被自动浮现。你们之间定下的约定、结论、谁纠正了谁，哪怕提到记忆或窗口，也填 life。拿不准填 life"},
                         "kind": {"type": "string", "enum": ["event", "state"]},
                         "event_date": {"type": "string", "description": "YYYY-MM-DD，拿不准就省略"},
                     }, "required": ["fact"]}},

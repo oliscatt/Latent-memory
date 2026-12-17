@@ -289,6 +289,7 @@ function fill(anim){
       <div class="acts"><button class="go" type="button" data-hut="day">回到那一天</button><button class="go dim" type="button" data-hut="wrong">这段记错了</button></div></div>
     <ol class="rank">${STONES.map((s, k) => `<li><button type="button" data-k="${k}" aria-current="${k === sel}"><span class="no">${k + 1}</span><span>${esc(s.idx)}</span><span class="w"><i>${s.n}</i>次</span></button></li>`).join('')}</ol>`;
   if (anim) $('#sh h1').classList.add('ink');
+  $('#read').scrollTop = 0;   // 换一块从头看，不留着上一块滑到的位置
 }
 $('#read').addEventListener('click', e => {
   const h = e.target.closest('[data-hut]');
@@ -353,8 +354,10 @@ hut.api('/top?n=5').then(r => {
   STONES.splice(0, 5, ...r.items.map(x => {
     /* 索引行是「事件／感受／当下」三段，拆开放；正文块去掉小标题 */
     const t = x.text.replace(/^#+ .*$/gm, '').trim(), ix =t.match(/事件：\*\*\s*(.+?)；\s*\*\*感受：\*\*\s*(.+?)；\s*\*\*当下：\*\*\s*(.+)/s);
-    return {d:x.date || '', at:'', n:x.recalls, idx:x.title, b:ix ? ix[1] : t.replace(/\*\*/g, ''), now:ix ? ix[3].trim() : ''};
+    return {d:x.date || '', at:'', n:x.recalls, idx:hut.title(x), b:ix ? ix[1] : t.replace(/\*\*/g, ''), now:ix ? ix[3].trim() : ''};
   }));
+  /* 石头上印的日期也跟内页一起换成真的 */
+  stEls.forEach((el, k) => { const m = STONES[k]; el.querySelector('.dt').textContent = short(m.d); el.setAttribute('aria-label', `${short(m.d)}，想起 ${m.n} 次`); });
   fill(false); layout();
 });
 })();

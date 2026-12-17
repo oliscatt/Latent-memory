@@ -66,8 +66,12 @@ button{-webkit-tap-highlight-color:transparent;font:inherit;color:inherit}
 .fg em{font:italic 400 11px/1.2 var(--f-latin);color:#7a6858}
 .pip{display:inline-block;width:14px;height:2px;margin:0 7px 2px 0;vertical-align:middle;border-radius:1px}
 .lc blockquote{position:relative;margin:16px 0 0;padding-left:12px;font:400 11.5px/1.9 var(--f-cn);color:#4e4035;outline:0;border-radius:2px;transition:background .3s,box-shadow .3s;-webkit-touch-callout:none}
-.lc blockquote::before{content:"";position:absolute;left:0;top:5px;bottom:5px;width:1.5px;border-radius:1px;background:linear-gradient(var(--qc,var(--gold-2)),rgba(176,138,69,.15))}
+.lc blockquote{padding-left:10.5px;border-left:1.5px solid;border-image:linear-gradient(var(--qc,var(--gold-2)),rgba(176,138,69,.15)) 1}   /* 左边那道竖线：框会滚，画成边框才不跟着字跑 */
 .lc blockquote.hold{background:rgba(176,138,69,.06)}
+/* 签证那段话长了就在自己框里上下滑（书页其余地方照旧拦着手势，好横着翻页） */
+.lc blockquote{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;scrollbar-width:none}
+.lc blockquote::-webkit-scrollbar{display:none}
+.ghost{flex:1 1 0}
 .lc blockquote p{margin:0}
 .lc blockquote p + p{margin-top:6px}
 .lc blockquote[contenteditable=true]{background:rgba(176,138,69,.08);box-shadow:0 0 0 5px rgba(176,138,69,.08);cursor:text;user-select:text;-webkit-user-select:text;caret-color:var(--gold)}
@@ -92,15 +96,19 @@ button{-webkit-tap-highlight-color:transparent;font:inherit;color:inherit}
 .foot.rev:not([disabled]):active svg{transform:scaleX(-1) translateX(2px)}
 .foot:focus-visible{outline:1.5px solid var(--glacier);outline-offset:-2px}
 /* 章 */
-.stamp{position:absolute;border:0;background:transparent;padding:0;cursor:pointer;rotate:var(--rot);scale:var(--sz);transition:opacity .35s var(--ease),filter .35s var(--ease)}
-.stamp svg{display:block;overflow:visible;mix-blend-mode:multiply}
+.stamp{position:absolute;border:0;background:transparent;padding:0;cursor:pointer;rotate:var(--rot);scale:var(--sz);transition:opacity .35s var(--ease),filter .35s var(--ease);will-change:transform}   /* 章单独一层，盖章动画在这一层里跑 */
+.stamp svg{display:block;overflow:visible}   /* 不用正片叠底，少一层混合 */
 .stamp:focus-visible{outline:1.5px dashed var(--glacier);outline-offset:3px}
 .has-sel .stamp:not(.on){opacity:.32;filter:saturate(.5)}
 .stamp.wait{opacity:0}
-.stamp.press{animation:press .56s cubic-bezier(.3,1.35,.5,1) both}
-@keyframes press{0%{transform:scale(1.42);opacity:0;filter:blur(1.4px)}42%{transform:scale(.95);opacity:1;filter:none}68%{transform:scale(1.02)}100%{transform:none}}
+.stamp.press{animation:press .45s cubic-bezier(.2,.7,.3,1) both}
+/* 盖章只落下、淡入，不放大缩小：iOS 上章带印泥滤镜，动画里只要缩放（放大到 1.42 或压扁到 .92 都试过），
+   动画结束就得按原尺寸重画一遍，中间空几帧，就是“盖下去、抬起来、再出现”。iPhone 真机上逐版试过。
+   动画结束也不撤 press，停在最后一帧，免得撤掉那一下章再挪一点（看着像抖） */
+@keyframes press{0%{opacity:0;transform:translateY(-10px)}100%{opacity:1;transform:translateY(0)}}
 .stamp.tap{animation:tap .32s var(--ease)}
-@keyframes tap{0%{transform:none}35%{transform:scale(.93)}100%{transform:none}}
+.stamp.press.tap{animation:press .45s cubic-bezier(.2,.7,.3,1) both,tap .32s var(--ease)}   /* 同名的 press 接着算、不重播 */
+@keyframes tap{0%{transform:none}35%{transform:translateY(2px)}100%{transform:none}}   /* 点章往下按一下，同样不缩放 */
 /* 空护照 */
 .empty{position:absolute;left:18px;right:calc(16px + var(--cr,0px));top:190px;text-align:center}
 .empty svg{width:96px;height:96px;color:#b9a991;opacity:.7}
@@ -111,6 +119,10 @@ button{-webkit-tap-highlight-color:transparent;font:inherit;color:inherit}
 .leaf.on{display:block}
 .face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;overflow:hidden;background-repeat:no-repeat}
 .face.back{transform:rotateY(180deg)}
+/* 翻页那张纸是左右页的复制品，转动时每帧都要重画：去掉印泥滤镜和混合，纸转得动 */
+.leaf{will-change:transform}
+.leaf g[filter]{filter:none}
+.leaf .ink,.leaf .stamp svg{mix-blend-mode:normal}
 .face::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(60,40,20,var(--shade,0)),rgba(60,40,20,0) 70%);pointer-events:none}
 .face.back::after{background:linear-gradient(270deg,rgba(60,40,20,var(--shade,0)),rgba(60,40,20,0) 70%)}
 
@@ -237,6 +249,7 @@ const ellBot = (cx, cy, rx, ry) => `M${cx - rx},${cy} A${rx},${ry} 0 0 0 ${cx + 
 const PEAKS = 'M0,9 L4.2,2.6 L6.4,5.4 L9.4,0 L13,6.2 L14.6,4.4 L18,9 Z'; // 菲茨罗伊那一排尖峰
 const LAT = `font-family="Fraunces,Georgia,serif"`, CN = `font-family="'Noto Serif SC',serif"`, MONO = `font-family="'IBM Plex Mono',monospace"`;
 const no = m => 'No.' + pad(m.i + 1);
+const wn = m => m.w ? pad(m.w) : '—';   // 里程碑没写第几窗时印一道横线
 /* 一圈小珠点 */
 const beads = (cx, cy, rx, ry, n, r = .75) => Array.from({length:n}, (_, k) => { const a = k/n*Math.PI*2; return `<circle cx="${(cx + rx*Math.cos(a)).toFixed(2)}" cy="${(cy + ry*Math.sin(a)).toFixed(2)}" r="${r}" fill="currentColor"/>`; }).join('');
 const STAMP = {
@@ -249,10 +262,10 @@ const STAMP = {
       <path id="${id}a" d="${arcTop(c, c, 41.2)}" fill="none"/><path id="${id}b" d="${arcBot(c, c, 45.6)}" fill="none"/>
       <text ${LAT} font-size="7" font-weight="600" letter-spacing="1.9" fill="currentColor"><textPath href="#${id}a" startOffset="50%" text-anchor="middle">ENTRY · ${dp ? dp.y : no(m)}</textPath></text>
       ${beads(c, c, 34.2, 34.2, 44, .55)}
-      <text ${m.p ? CN : LAT} font-size="${m.p ? 7.2 : 6.6}" font-weight="600" letter-spacing="${m.p ? 2.6 : 1.8}" fill="currentColor"><textPath href="#${id}b" startOffset="50%" text-anchor="middle">${m.p ? esc(m.p) : m.d ? 'WINDOW ' + pad(m.w) : 'MILESTONE'}</textPath></text>
+      <text ${m.p ? CN : LAT} font-size="${m.p ? 7.2 : 6.6}" font-weight="600" letter-spacing="${m.p ? 2.6 : 1.8}" fill="currentColor"><textPath href="#${id}b" startOffset="50%" text-anchor="middle">${m.p ? esc(m.p) : m.d ? 'WINDOW ' + wn(m) : 'MILESTONE'}</textPath></text>
       <circle cx="${c - 43.3}" cy="${c}" r="1.4" fill="currentColor"/><circle cx="${c + 43.3}" cy="${c}" r="1.4" fill="currentColor"/>
       ${dp ? `<path d="${PEAKS}" transform="translate(${c - 7.2} ${c - 20}) scale(.8)" fill="currentColor"/>` : `<text x="${c}" y="${c - 12}" ${LAT} font-size="6.4" letter-spacing="2" text-anchor="middle" fill="currentColor">WINDOW</text>`}
-      <text x="${c}" y="${c + 6}" ${LAT} font-size="${dp ? 19 : 21}" font-weight="600" text-anchor="middle" fill="currentColor">${dp ? pad(dp.mo) + '·' + dp.da : pad(m.w)}</text>
+      <text x="${c}" y="${c + 6}" ${LAT} font-size="${dp ? 19 : 21}" font-weight="600" text-anchor="middle" fill="currentColor">${dp ? pad(dp.mo) + '·' + dp.da : wn(m)}</text>
       <line x1="${c - 20}" y1="${c + 11}" x2="${c + 20}" y2="${c + 11}" stroke="currentColor" stroke-width=".7"/>
       <text x="${c}" y="${c + 22.5}" ${CN} font-size="${fs}" font-weight="600" text-anchor="middle" fill="currentColor">${esc(m.t)}</text>`};
   },
@@ -265,7 +278,7 @@ const STAMP = {
       <line x1="5.5" y1="22" x2="${W - 5.5}" y2="22" stroke="currentColor" stroke-width=".8"/>
       <path d="${PEAKS}" transform="translate(11 9) scale(.8)" fill="currentColor"/>
       <text x="${W/2 + 5}" y="16.6" ${LAT} font-size="6.8" font-weight="600" letter-spacing="2.4" text-anchor="middle" fill="currentColor">ARRIVED</text>
-      <text x="${W/2}" y="44" ${LAT} font-size="15" font-weight="600" font-style="italic" text-anchor="middle" fill="currentColor">${dp ? `${dp.da} ${MON[dp.mo - 1]} ${dp.y}` : 'WINDOW ' + pad(m.w)}</text>
+      <text x="${W/2}" y="44" ${LAT} font-size="15" font-weight="600" font-style="italic" text-anchor="middle" fill="currentColor">${dp ? `${dp.da} ${MON[dp.mo - 1]} ${dp.y}` : 'WINDOW ' + wn(m)}</text>
       <text x="${W/2}" y="64" ${CN} font-size="${fs}" font-weight="600" text-anchor="middle" fill="currentColor">${esc(m.t)}</text>`};
   },
   /* 椭圆章：上弧 MILESTONE，下弧日期，中间标题 */
@@ -277,7 +290,7 @@ const STAMP = {
       ${beads(cx, cy, 46.4, 25, 46, .5)}
       <path id="${id}a" d="${ellTop(cx, cy, 53.6, 32.2)}" fill="none"/><path id="${id}b" d="${ellBot(cx, cy, 57.2, 35.8)}" fill="none"/>
       <text ${LAT} font-size="6.6" font-weight="600" letter-spacing="2.2" fill="currentColor"><textPath href="#${id}a" startOffset="50%" text-anchor="middle">MILESTONE · ${pad(m.i + 1)}</textPath></text>
-      <text ${MONO} font-size="6.6" letter-spacing="1.4" fill="currentColor"><textPath href="#${id}b" startOffset="50%" text-anchor="middle">${dp ? `${dp.y}.${pad(dp.mo)}.${dp.da}` : 'W' + pad(m.w)}</textPath></text>
+      <text ${MONO} font-size="6.6" letter-spacing="1.4" fill="currentColor"><textPath href="#${id}b" startOffset="50%" text-anchor="middle">${dp ? `${dp.y}.${pad(dp.mo)}.${dp.da}` : 'W' + wn(m)}</textPath></text>
       <text x="${cx - 52}" y="${cy + 2.4}" ${LAT} font-size="7" text-anchor="middle" fill="currentColor">✦</text><text x="${cx + 52}" y="${cy + 2.4}" ${LAT} font-size="7" text-anchor="middle" fill="currentColor">✦</text>
       <text x="${cx}" y="${cy + fs*.36}" ${CN} font-size="${fs}" font-weight="600" text-anchor="middle" fill="currentColor">${esc(m.t)}</text>`};
   },
@@ -289,8 +302,8 @@ const STAMP = {
       <polygon points="${pts(49)}" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
       <polygon points="${pts(43)}" fill="none" stroke="currentColor" stroke-width=".8" stroke-linejoin="round"/>
       ${Array.from({length:8}, (_, k) => { const a = k*Math.PI/4; return `<circle cx="${(c + 45.6*Math.cos(a)).toFixed(2)}" cy="${(c + 45.6*Math.sin(a)).toFixed(2)}" r=".9" fill="currentColor"/>`; }).join('')}
-      <text x="${c}" y="25" ${LAT} font-size="6.2" font-weight="600" letter-spacing="2.2" text-anchor="middle" fill="currentColor">WINDOW</text>
-      <text x="${c}" y="55" ${LAT} font-size="30" font-weight="600" text-anchor="middle" fill="currentColor">${pad(m.w)}</text>
+      <text x="${c}" y="25" ${LAT} font-size="6.2" font-weight="600" letter-spacing="2.2" text-anchor="middle" fill="currentColor">${m.w ? 'WINDOW' : 'MILESTONE'}</text>
+      <text x="${c}" y="${m.w ? 55 : 53}" ${LAT} font-size="${m.w ? 30 : 21}" font-weight="600" text-anchor="middle" fill="currentColor">${m.w ? pad(m.w) : dp ? pad(dp.mo) + '·' + dp.da : '—'}</text>
       <text x="${c}" y="69" ${CN} font-size="${fs}" font-weight="600" text-anchor="middle" fill="currentColor">${esc(m.t)}</text>
       <text x="${c}" y="81" ${MONO} font-size="6" letter-spacing="1" text-anchor="middle" fill="currentColor">${dp ? `${dp.y}·${pad(dp.mo)}·${dp.da}` : no(m)}</text>`};
   },
@@ -303,7 +316,7 @@ const STAMP = {
       <circle cx="${c}" cy="${c}" r="38" fill="none" stroke="currentColor" stroke-width="2"/>
       <path id="${id}a" d="${arcTop(c, c, 28.8)}" fill="none"/><path id="${id}b" d="${arcBot(c, c, 34.4)}" fill="none"/>
       <text ${CN} font-size="${fs}" font-weight="600" letter-spacing="1.2" fill="currentColor"><textPath href="#${id}a" startOffset="50%" text-anchor="middle">${esc(m.t)}</textPath></text>
-      <text ${LAT} font-size="6.4" font-weight="600" letter-spacing="2" fill="currentColor"><textPath href="#${id}b" startOffset="50%" text-anchor="middle">${m.p ? 'W' + pad(m.w) + ' · ' + esc(m.p) : 'WINDOW · ' + pad(m.w)}</textPath></text>
+      <text ${LAT} font-size="6.4" font-weight="600" letter-spacing="2" fill="currentColor"><textPath href="#${id}b" startOffset="50%" text-anchor="middle">${m.p ? 'W' + wn(m) + ' · ' + esc(m.p) : 'WINDOW · ' + wn(m)}</textPath></text>
       <line x1="6" y1="${c - 9}" x2="78" y2="${c - 9}" stroke="currentColor" stroke-width="1"/><line x1="6" y1="${c + 9}" x2="78" y2="${c + 9}" stroke="currentColor" stroke-width="1"/>
       <text x="${c}" y="${c + 3.6}" ${MONO} font-size="10.5" font-weight="500" letter-spacing=".6" text-anchor="middle" fill="currentColor">${dp ? `${dp.da}.${pad(dp.mo)}.${dp.y.slice(2)}` : no(m)}</text>
       ${waves}`};
@@ -319,7 +332,7 @@ const STAMP = {
       <text x="21.5" y="${H/2 + 1}" ${LAT} font-size="17" font-weight="600" text-anchor="middle" fill="currentColor">${pad(m.i + 1)}</text>
       <text x="21.5" y="${H/2 + 12}" ${LAT} font-size="5.2" letter-spacing="1.4" text-anchor="middle" fill="currentColor">No.</text>
       <text x="${(36 + W - 7)/2}" y="22" ${LAT} font-size="6.4" font-weight="600" letter-spacing="2.4" text-anchor="middle" fill="currentColor">ADMITTED</text>
-      <text x="${(36 + W - 7)/2}" y="41" ${LAT} font-size="13" font-weight="600" font-style="italic" text-anchor="middle" fill="currentColor">${dp ? `${pad(dp.mo)}.${dp.da}.${dp.y}` : 'W ' + pad(m.w)}</text>
+      <text x="${(36 + W - 7)/2}" y="41" ${LAT} font-size="13" font-weight="600" font-style="italic" text-anchor="middle" fill="currentColor">${dp ? `${pad(dp.mo)}.${dp.da}.${dp.y}` : 'W ' + wn(m)}</text>
       <text x="${(36 + W - 7)/2}" y="58" ${CN} font-size="${fs}" font-weight="600" text-anchor="middle" fill="currentColor">${esc(m.t)}</text>`};
   },
   /* 长条日戳：两头尖的长条，一行日期一行标题 */
@@ -329,7 +342,7 @@ const STAMP = {
     return {W, H, body:`
       <path d="${d(0)}" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>
       <path d="${d(4.2)}" fill="none" stroke="currentColor" stroke-width=".8" stroke-linejoin="round"/>
-      <text x="${W/2}" y="21" ${LAT} font-size="10" font-weight="600" letter-spacing="1.6" text-anchor="middle" fill="currentColor">★ ${dp ? `${dp.da} ${MON[dp.mo - 1]} ${dp.y}` : 'WINDOW ' + pad(m.w)} ★</text>
+      <text x="${W/2}" y="21" ${LAT} font-size="10" font-weight="600" letter-spacing="1.6" text-anchor="middle" fill="currentColor">★ ${dp ? `${dp.da} ${MON[dp.mo - 1]} ${dp.y}` : 'WINDOW ' + wn(m)} ★</text>
       <text x="${W/2}" y="36.5" ${CN} font-size="${fs}" font-weight="600" text-anchor="middle" fill="currentColor">${esc(m.t)}</text>`};
   },
 };
@@ -353,7 +366,7 @@ function mrzLines(sel){
     return [fill(`P<LTN${HOLDER.mrz}`), fill(`S${pad(MS.length)}<<P${pad(PAGES.length)}<<${f ? f.d.replaceAll('-', '') : '00000000'}`)];
   }
   const m = MS[sel];
-  return [fill(`V<LTN<MILESTONE<${pad(m.i + 1)}<OF<${pad(MS.length)}`), fill(`W${pad(m.w)}<${(m.d || '0000-00-00').replaceAll('-', '')}<CONFIRMED<TA`)];
+  return [fill(`V<LTN<MILESTONE<${pad(m.i + 1)}<OF<${pad(MS.length)}`), fill(`W${m.w ? pad(m.w) : '00'}<${(m.d || '0000-00-00').replaceAll('-', '')}<CONFIRMED<TA`)];
 }
 function preface(){
   const f = first(), txt = custom || PREFACE, n = MS.length;
@@ -368,7 +381,7 @@ function preface(){
 function visa(m){
   return `<div class="lc ink" data-k="v${m.i}" style="--qc:${m.ink}"><div class="top"><b>VISA</b><span>No. ${pad(m.i + 1)} / ${pad(MS.length)}</span></div>
     <p class="lab"><i class="pip" style="background:${m.ink}"></i>MILESTONE · 里程碑</p><h2>${esc(m.t)}</h2>
-    <div class="fg"><div><b>DATE · 日期</b><span>${m.d ? `<i>${m.d.replaceAll('-', '.')}</i>` : '<em>—</em>'}</span></div><div><b>WINDOW · 窗口</b><span>第 <i>${m.w}</i> 个</span></div>
+    <div class="fg"><div><b>DATE · 日期</b><span>${m.d ? `<i>${m.d.replaceAll('-', '.')}</i>` : '<em>—</em>'}</span></div><div><b>WINDOW · 窗口</b><span>${m.w ? `第 <i>${m.w}</i> 个` : '<em>—</em>'}</span></div>
       ${m.p ? `<div class="wide"><b>PLACE · 地点</b><span>${esc(m.p)}</span></div>` : ''}</div>
     <blockquote>${esc(m.q)}</blockquote>
     <p class="src"><button class="lnk" type="button" data-act="home">回扉页</button></p>
@@ -409,7 +422,7 @@ function stampPage(p, wait){
     const {W, H:h, svg} = stampSVG(m), s = SLOTS[m.slot];
     const a = m.rot*Math.PI/180, hw = (W*Math.abs(Math.cos(a)) + h*Math.abs(Math.sin(a)))/2*m.sz;
     const cx = hw*2 > VW - 18 ? VW/2 : clamp(16 + s.x*(VW - 32) + m.jx, 10 + hw, VW - 8 - hw), cy = y0 + s.y*(y1 - y0) + m.jy;
-    return `<button type="button" class="stamp${wait ? ' wait' : ''}${m.i === sel ? ' on' : ''}" data-i="${m.i}" aria-label="${esc(m.t)}${m.d ? '，' + m.d : ''}" style="left:${(cx - W/2).toFixed(1)}px;top:${(cy - h/2).toFixed(1)}px;--rot:${m.rot.toFixed(1)}deg;--sz:${m.sz.toFixed(3)}">${svg}</button>`;
+    return `<button type="button" class="stamp${wait && !pressed.has(m.i) ? ' wait' : ''}${m.i === sel ? ' on' : ''}" data-i="${m.i}" aria-label="${esc(m.t)}${m.d ? '，' + m.d : ''}" style="left:${(cx - W/2).toFixed(1)}px;top:${(cy - h/2).toFixed(1)}px;--rot:${m.rot.toFixed(1)}deg;--sz:${m.sz.toFixed(3)}">${svg}</button>`;
   }).join('');
   const empty = MS.length ? '' : `<div class="empty ink"><svg viewBox="0 0 96 96" aria-hidden="true"><circle cx="48" cy="48" r="44" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="3 4"/><circle cx="48" cy="48" r="34" fill="none" stroke="currentColor" stroke-width=".7" stroke-dasharray="2 4"/><path d="${PEAKS}" transform="translate(30 42) scale(2)" fill="none" stroke="currentColor" stroke-width=".5"/></svg>
     <p>还没有章。里程碑长得慢，不用硬凑——真发生了一件事，TA 提议写进人格文件、你们一起确认了，这里就盖下第一个。</p></div>`;
@@ -418,21 +431,27 @@ function stampPage(p, wait){
   const hasSel = sel >= 0 && MS[sel].pg === p;
   return `<div class="vp${hasSel ? ' has-sel' : ''}"><div class="vh ink"><b>VISAS</b></div>${empty}${stamps}${foot}</div>`;
 }
-const seen = new Set();
-function renderRight(press){
-  $('#iR').innerHTML = stampPage(cur, press);
-  if (press) pressAll();
-  seen.add(cur);
+/* 盖章：这一页还没盖的章，从上往下一个接一个盖（页上的位置本来就是从上往下排的）。
+   装进全景时等页面淡入了再开始；盖到一半窗口变了、重画了，已经盖下去的不再重盖，没盖的接着排 */
+const pressed = new Set(), GAP = 600;   // 比盖章动画 .45s 长：一个落定了再盖下一个
+let pressTok = 0;
+function renderRight(){
+  lastVW = VW;
+  $('#iR').innerHTML = stampPage(cur, true);
+  pressAll();
 }
 function pressAll(){
-  [...document.querySelectorAll('#iR .stamp.wait')].forEach((s, k) => setTimeout(() => {
-    s.classList.remove('wait'); s.classList.add('press');
-    s.addEventListener('animationend', () => s.classList.remove('press'), {once:true});
-    setTimeout(thud, 230);
-  }, 140 + k*170));
+  const t = ++pressTok;
+  hut.visible.then(() => {
+    if (t !== pressTok) return;
+    const ids = [...document.querySelectorAll('#iR .stamp.wait')].map(s => +s.dataset.i).sort((a, b) => MS[a].slot - MS[b].slot);
+    ids.forEach((i, k) => setTimeout(() => {
+      if (t !== pressTok) return;
+      const s = document.querySelector(`#iR .stamp[data-i="${i}"]`); pressed.add(i); if (!s) return;
+      s.classList.remove('wait'); s.classList.add('press');
+    }, 120 + k*GAP));
+  });
 }
-/* 盖下去那一下，整本护照轻轻一沉 */
-function thud(){ if (RM) return; $('#book').animate([{transform:'none'}, {transform:'translateY(1.2px)'}, {transform:'none'}], {duration:170, easing:'ease-out'}); }
 
 /* ---------- 画面 ---------- */
 const bg = $('#bg'), book = $('#book'), pL = $('#pL'), pR = $('#pR'), leaf = $('#leaf');
@@ -469,7 +488,7 @@ function select(i){
   const vp = $('#iR .vp');
   vp.classList.toggle('has-sel', sel >= 0 && MS[sel].pg === cur);
   vp.querySelectorAll('.stamp').forEach(s => s.classList.toggle('on', +s.dataset.i === sel));
-  if (sel >= 0){ const s = vp.querySelector(`.stamp[data-i="${sel}"]`); s.classList.remove('tap'); void s.offsetWidth; s.classList.add('tap'); thud(); }
+  if (sel >= 0){ const s = vp.querySelector(`.stamp[data-i="${sel}"]`); s.classList.remove('tap'); void s.offsetWidth; s.classList.add('tap'); }
   renderLeft(true);
 }
 
@@ -490,13 +509,13 @@ function prepare(dir, to){
   leaf.classList.add('on');
   $('#iB').innerHTML = $('#iL').innerHTML;
   const lc = $('#iB .lc'); if (lc) lc.classList.remove('in');
-  if (dir > 0){ $('#iF').innerHTML = $('#iR').innerHTML; $('#iR').innerHTML = stampPage(to, !seen.has(to)); }
+  if (dir > 0){ $('#iF').innerHTML = $('#iR').innerHTML; $('#iR').innerHTML = stampPage(to, true); }
   else $('#iF').innerHTML = stampPage(to, false);
 }
 function land(dir, to){
   leaf.classList.remove('on'); cur = to;
-  if (dir > 0){ if (!seen.has(to)) pressAll(); seen.add(to); }
-  else renderRight(false);
+  if (dir > 0) pressAll();
+  else renderRight();
   busy = false;
 }
 function flipTo(to){
@@ -532,7 +551,7 @@ let dragged = false;
     const p = dir > 0 ? -leafDeg/180 : 1 + leafDeg/180, go = p > .45 || (dir > 0 ? v < -.35 : v > .35);
     const to = cur + dir; busy = true;
     if (go) animate(leafDeg, dir > 0 ? -180 : 0, () => land(dir, to));
-    else animate(leafDeg, dir > 0 ? 0 : -180, () => { leaf.classList.remove('on'); renderRight(false); busy = false; });
+    else animate(leafDeg, dir > 0 ? 0 : -180, () => { leaf.classList.remove('on'); renderRight(); busy = false; });
   };
   book.addEventListener('pointerup', up); book.addEventListener('pointercancel', up);
   addEventListener('keydown', e => {
@@ -586,8 +605,8 @@ function startEdit(q){
 
 /* ---------- 示例／空护照 ---------- */
 function load(list){
-  build(list); cur = 0; sel = -1; seen.clear();
-  renderLeft(true); renderRight(true);
+  build(list); cur = 0; sel = -1; pressed.clear();
+  renderLeft(true); renderRight();
 }
 $('#pp').addEventListener('click', e => {
   const b = e.target.closest('[data-v]'); if (!b || busy) return;
@@ -596,13 +615,20 @@ $('#pp').addEventListener('click', e => {
   load(b.dataset.v === 'sample' ? SAMPLE : []);
 });
 
-addEventListener('resize', () => { layout(); if (!busy){ renderRight(false); } });
-layout(); load(SAMPLE);
+/* iPhone 上装在框里时 resize 会一阵一阵地来（框跟着内容调高度），每次都整页重画章就是一直在闪：
+   右页可用宽度真变了才重画，别的只重新摆位置 */
+let lastVW = 0;
+addEventListener('resize', () => { layout(); if (!busy && Math.abs(VW - lastVW) > 2) renderRight(); });
+layout();   // 先不盖示例：等真数据回来再盖，免得同一本护照盖两遍（示例一遍、真的一遍）
 
 /* ---------- 真数据：人格文件里程碑那一节（/admin/api/milestones）。
    一条的标题写成「名字 · 第 N 窗 · 日期 · 地点」，后三样可省 ---------- */
 hut.api('/milestones').then(r => {
-  if (!r || !r.items.length) return;
+  if (!r || !r.items.length){ load(SAMPLE); return; }
+  /* 接进自己的前端时，持有人、扉页也可以一起给；给了就不再露示例／空护照开关 */
+  if (r.holder) Object.assign(HOLDER, r.holder);
+  if (Array.isArray(r.preface)) PREFACE.splice(0, PREFACE.length, ...r.preface);
+  $('#pp').style.display = 'none';
   load(r.items.map(({title, body}) => {
     const parts = title.split(/\s*·\s*/), m = {t:parts[0], q:body};
     for (const p of parts.slice(1)){
