@@ -51,6 +51,7 @@ import hashlib
 import heapq
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -215,6 +216,24 @@ def tokenize(text: str):
     return [s[i:i + 2] for i in range(len(s) - 1)]
 
 
+def dialogue_events(text, limit=320):
+    """按用户发言和段落抽取事件原文范围。超长段在句末断开，无标点时也保留全文。"""
+    start = 0
+    while start < len(text):
+        end = min(len(text), start + limit)
+        turn = text.find("\nuser：", start, end)
+        if turn >= 0:
+            end = turn + 1
+        elif end < len(text):
+            lower = start + limit // 2
+            boundary = max(text.rfind(mark, lower, end) for mark in ("\n", "。", "！", "？", ". "))
+            if boundary >= lower:
+                end = boundary + 1
+        if text[start:end].strip():
+            yield start, end
+        start = end
+
+
 class BM25:
     """Okapi BM25。tf 饱和(k1)+长度归一(b)+平滑 idf(不产负值)。"""
 
@@ -341,6 +360,17 @@ def _ccount_entry(text, tf):
     return (tf, diff, math.sqrt(sum(v * v for v in cc.values())))
 
 
+class LocalEpisodeRanker:
+    """显式开启的离线重排。模型必须已缓存，服务端不下载模型或上传文本。"""
+    def __init__(self):
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+        self.model = TextCrossEncoder("BAAI/bge-reranker-v2-m3-int8",
+                                      local_files_only=True, threads=4)
+
+    def __call__(self, query, texts):
+        return list(self.model.rerank(query, texts, batch_size=4))
+
+
 class MemoryIndex:
     """记忆检索索引：add 片段 → build → retrieve。权重随命中浮沉（用进废退）。"""
 
@@ -357,6 +387,7 @@ class MemoryIndex:
         # 只在 embed=True 时解析——零依赖档不该因为解析配置就报错。
         self.provider = (provider or resolve_provider()) if embed else None
         self.cache_path = cache_path
+        self.episode_ranker = None
         # 向量层"算不算有信号"的门槛，**三种情形三套处理**：
         #   零依赖（embed=False）：bigram 余弦对不相干文本真会给 0，>0 就够 → 0.0
         #   真 embedding 且**该模型标定过**：用标定值（如 bge-small-zh-v1.5 的 0.45）
@@ -447,6 +478,10 @@ class MemoryIndex:
             raise
 
     def _release_structures(self):
+        self._episodes = []
+        self._events = []
+        self._event_df = Counter()
+        self._event_vectors = None
         self._bm25 = self._cvecs = self._ccounts = self._vec_cache = None
         self._df_cache = {}
         self._neighbors = {}
@@ -465,7 +500,6 @@ class MemoryIndex:
                 # 3 万块、1024 维时是 320MB 文本再解析出第二份向量，峰值比整库重读还高。
                 # 只留现有块的条目，向量与 _cvecs 共用同一份数组，多占的只是字典本身；
                 # 下一次增量存盘时，文件里已不在库中的旧条目随之去掉
-                cache.vectors = {text_key(c): v for c, v in zip(self.chunks, self._cvecs)}
                 self._vec_cache = cache
         else:
             # 余弦路的词频表与 BM25 词频只差大小写（tokenize 先 lower，bigram_counts
@@ -473,6 +507,7 @@ class MemoryIndex:
             # 每块记 (BM25 词频, 差异项或 None, 范数)，没有大写字母的块差异项必为 None。
             # 差异项里的 0 表示“余弦路没有这个键”。打分见 _vector_scores。
             self._ccounts = [_ccount_entry(c, tf) for c, tf in zip(self.chunks, self._bm25.tf)]
+        self._build_events()
         self._neighbors = self._build_graph()
         # 文档频次，供 query_miss_rate 用；只读，直接共用 BM25 那份，不另复制
         self._df_cache = self._bm25.df
@@ -525,6 +560,9 @@ class MemoryIndex:
             self.chunks, self.meta, self.weights, self.paths = (
                 pick(old_chunks), pick(self.meta), pick(old_w), pick(self.paths))
             bm.tf, bm.doc_lengths = pick(old_tf), pick(bm.doc_lengths)
+            # 仅退场没有新增时也要更新语料规模，否则下一次查询会按旧下标读越界。
+            bm.N = len(bm.tf)
+            bm.avgdl = sum(bm.doc_lengths) / bm.N if bm.N else 0.0
             if self.embed:
                 self._cvecs = pick(old_vec)
             else:
@@ -586,7 +624,209 @@ class MemoryIndex:
             # 与重启同一套对号：新块正文命中账本的要撤，新进的索引摘要要跟着已撤的正文退出
             self.retracted = set()
             self._apply_retraction_log()
+        if (retire and self._events) or any((meta or {}).get("dialogue") for _, meta, _, _ in plan):
+            self._build_events()
         return added
+
+    def _build_events(self):
+        """事件只作检索指针，不产生新记录、时间戳或权重。索引下标变动后重新对齐。"""
+        events = []
+        for i, (text, meta) in enumerate(zip(self.chunks, self.meta)):
+            if not meta.get("dialogue"):
+                continue
+            for start, end in dialogue_events(text):
+                events.append((i, i, start, end))
+            if (i and self.paths[i] and self.paths[i] == self.paths[i-1]
+                    and self.meta[i-1].get("dialogue")
+                    and self.meta[i-1]["chunk_index"] + 1 == meta["chunk_index"]
+                    and not text.startswith("user：")):
+                events.append((i-1, i, max(0, len(self.chunks[i-1])-160), min(160, len(text))))
+        self._events = events
+        self._episodes = self._group_dialogue_turns()
+        # 用整块文档频率给短问句里的单字降噪；单字只参与排序，不能独立放行。
+        self._event_df.clear()
+        if events:
+            for text, meta in zip(self.chunks, self.meta):
+                if meta.get("dialogue"):
+                    self._event_df.update(set(text.lower()))
+        self._event_vectors = None
+        # 只让本地提供方处理原文切片，云端不额外发送内容或产生请求。
+        if events and self.embed and self.vec_calibrated and getattr(self.provider, "kind", None) == "local":
+            texts = [self._event_text(e) for e in events]
+            self._event_vectors = embed_with_cache(self.provider, texts, self._vec_cache)
+            if self.episode_ranker is None and os.getenv("LATENT_EPISODE_RERANK") == "1":
+                self.episode_ranker = LocalEpisodeRanker()
+        if self._vec_cache is not None:
+            live = {text_key(c): v for c, v in zip(self.chunks, self._cvecs)}
+            if self._event_vectors is not None:
+                live.update((text_key(t), v) for t, v in zip(texts, self._event_vectors))
+            self._vec_cache.vectors = live
+
+    def _group_dialogue_turns(self):
+        """一轮对话是一条可追溯的事件。保存来源坐标，不另存正文或推断因果。"""
+        episodes = []
+        current = []
+        previous = None
+        for i, (text, meta) in enumerate(zip(self.chunks, self.meta)):
+            if not meta.get("dialogue"):
+                continue
+            continuation = (previous == i - 1 and self.paths[i]
+                            and self.paths[i] == self.paths[previous]
+                            and self.meta[previous]["chunk_index"] + 1 == meta["chunk_index"])
+            if not continuation:
+                current = []
+            previous = i
+            starts = [m.start() for m in re.finditer(r"^user：", text, re.M)]
+            bounds = sorted(set([0, *starts, len(text)]))
+            for start, end in zip(bounds, bounds[1:]):
+                if start in starts or not current:
+                    current = []
+                    episodes.append(current)
+                current.append((i, start, end))
+        return episodes
+
+    def episode_candidates(self, query, *, top_n=3, hidden=None, qv=None, pool_size=12):
+        """以对话轮为单位聚合证据。问句中分散的线索可以在同一轮的不同段命中。"""
+        if not self._episodes or top_n <= 0:
+            return []
+        hidden = self.hidden_indices() if hidden is None else hidden
+        terms = {t: self._bm25.idf(t) for t in tokenize(query)
+                 if 0 < self._bm25.df[t] <= self._distinctive_df()}
+        chars = {c: math.log((len(self.chunks)+1)/(self._event_df[c]+1)) ** 2
+                 for c in dict.fromkeys(query.lower()) if c.isalnum() and self._event_df[c]}
+        if not query.strip() or (not chars and self._event_vectors is None):
+            return []
+        semantic = self._event_vectors is not None
+        if semantic and qv is None:
+            qv = self._query_vector(query)
+        by_chunk = defaultdict(list)
+        bridges = {}
+        for n, (a, b, lo, hi) in enumerate(self._events):
+            if a == b:
+                by_chunk[a].append((lo, hi, n))
+            else:
+                bridges[a, b] = n
+        hits = []
+        candidates = []
+        total = sum(chars.values()) or 1
+        term_total = sum(terms.values()) or 1
+        for parts in self._episodes:
+            if any(i in hidden or i in self.retracted or i in self.superseded
+                   or self.meta[i].get("status") != "current" for i, _, _ in parts):
+                continue
+            evidence = []
+            shared = set()
+            present = set()
+            local_spans = []
+            for i, start, end in parts:
+                for lo, hi, n in by_chunk[i]:
+                    left, right = max(start, lo), min(end, hi)
+                    if left >= right:
+                        continue
+                    piece = self.chunks[i][left:right].lower()
+                    words = {t for t in terms if t in piece}
+                    shared.update(words)
+                    letters = {c for c in chars if c in piece}
+                    present.update(letters)
+                    sim = _dot(self._event_vectors[n], qv) if semantic else 0
+                    local_spans.append((sim, (i, i, left, right)))
+                    local = sum(chars[c] for c in letters) / total
+                    evidence.append((sim + local, sim, i, left, right))
+            if not evidence:
+                continue
+            peak = max(item[1] for item in evidence)
+            if not shared and (not semantic or peak <= self.vec_floor):
+                continue
+            coverage = sum(chars[c] for c in present) / total
+            lexical = sum(terms[t] for t in shared) / term_total
+            score = peak + coverage + lexical
+            _, _, i, lo, hi = max(evidence)
+            hits.append(dict(id=i, score=score, similarity=peak, coverage=coverage,
+                             matches=len(shared), parts=parts, event_span=(i, i, lo, hi)))
+            if self.episode_ranker and semantic:
+                # 跨段片段也要落在同一轮内，不能把下一轮的问题算进这轮证据。
+                for (a, start, _), (b, _, stop) in zip(parts, parts[1:]):
+                    n = bridges.get((a, b))
+                    if n is not None:
+                        _, _, left, right = self._events[n]
+                        local_spans.append((_dot(self._event_vectors[n], qv),
+                                            (a, b, max(left, start), min(right, stop))))
+                candidates.extend((sim, span, hits[-1]) for sim, span in local_spans
+                                  if sim > self.vec_floor)
+        if candidates:
+            pool = heapq.nlargest(pool_size, candidates, key=lambda row: row[0])
+            logits = self.episode_ranker(query, [self._event_text(span) for _, span, _ in pool])
+            if len(logits) != len(pool) or not all(math.isfinite(x) for x in logits):
+                raise ValueError("事件重排返回的分数无效")
+            ranked_hits = {}
+            for (sim, span, hit), logit in zip(pool, logits):
+                parent = span[0]
+                if parent not in ranked_hits or logit > ranked_hits[parent]["score"]:
+                    ranked_hits[parent] = dict(hit, id=parent, event_span=span, similarity=sim,
+                                               score=float(logit), reranked=True)
+            return heapq.nlargest(top_n, ranked_hits.values(), key=lambda item: item["score"])
+        return heapq.nlargest(top_n, hits, key=lambda item: item["score"])
+
+    def episode_quotes(self, hit):
+        """提取起始发言、命中附近的原文和末句。各段独立引用，不拼成新的陈述。"""
+        first, last = hit["parts"][0], hit["parts"][-1]
+        i, j, lo, hi = hit["event_span"]
+        a, start, stop = first
+        b, begin, end = last
+        opening = self.chunks[a][start:stop].partition("\n")[0]
+        quotes = []
+        if opening.startswith("user："):
+            quotes.append(("发起", a, start, start + min(96, len(opening))))
+        if i == j:
+            quotes.append(("相关原文", i, lo, hi))
+        else:
+            quotes.extend([("相关原文", i, lo, len(self.chunks[i])), ("接续", j, 0, hi)])
+        final = self.chunks[b][begin:end].rstrip()
+        tail = max(final.rfind("\n") + 1, len(final) - 120)
+        if final and (b != j or begin + tail >= hi):
+            quotes.append(("本轮末句", b, begin + tail, begin + len(final)))
+        return quotes
+
+    def _event_text(self, event):
+        a, b, start, end = event
+        if a == b:
+            return self.chunks[a][start:end]
+        return self.chunks[a][start:] + "\n" + self.chunks[b][:end]
+
+    def _event_matches(self, query, qv, hidden, eligible):
+        """同一来源只取最佳事件。任何一端失效都不能借另一端把它带回来。"""
+        terms = {t: self._bm25.idf(t) for t in tokenize(query)
+                 if 0 < self._bm25.df[t] <= self._distinctive_df()}
+        best = {}
+        chars = {c: math.log((len(self.chunks) + 1) / (self._event_df[c] + 1)) ** 2
+                 for c in dict.fromkeys(query.lower()) if c.isalnum() and self._event_df[c]}
+        total = sum(chars.values()) or 1
+        for n, event in enumerate(self._events):
+            a, b = event[:2]
+            if any(j in hidden or j in self.retracted or j in self.superseded
+                   or self.meta[j].get("status") != "current" for j in (a, b)):
+                continue
+            if self._event_vectors is not None:
+                score = _dot(self._event_vectors[n], qv)
+                if score <= self.vec_floor:
+                    continue
+            elif a in eligible or b in eligible:
+                text = self._event_text(event).lower()
+                score = sum(w for t, w in terms.items() if t in text)
+                if not score:
+                    continue
+            else:
+                continue
+            parent = b if b in eligible and a not in eligible else a
+            # 问句换说法后，关键词可能只剩部分汉字。区分性字覆盖仅给局部证据加分，
+            # 原相似度仍负责准入。缺少共同字时保留纯语义命中的机会。
+            if self._event_vectors is not None:
+                text = self._event_text(event).lower()
+            coverage = sum(w for c, w in chars.items() if c in text) / total
+            local_score = score * (1 + coverage)
+            if parent not in best or local_score > best[parent][2]:
+                best[parent] = (score, event, local_score)
+        return best
 
     def _build_graph(self):
         """第三层·关系图谱（零依赖词面代理版）：共享"显著词"的块相连。
@@ -673,13 +913,16 @@ class MemoryIndex:
     def clear_primed_query_vectors(self):
         self._primed_query_vectors = {}
 
-    def _vector_scores(self, query):
+    def _query_vector(self, query):
+        cached = (getattr(self, "_primed_query_vectors", None) or {}).get(query)
+        return cached if cached is not None else self.provider.embed([query], is_query=True)[0]
+
+    def _vector_scores(self, query, qv=None):
         if self.embed:
             # **每次查询只算一个查询向量**：块那边已经缓存住了（build），查询这边
             # 按次算——云端档一次检索就是一个往返，不是全库一遍
-            qv = (getattr(self, "_primed_query_vectors", None) or {}).get(query)
             if qv is None:
-                qv = self.provider.embed([query], is_query=True)[0]
+                qv = self._query_vector(query)
             return [_dot(cv, qv) for cv in self._cvecs]
         # 与 chunking_experiment.cosine 逐位相同：点积与平方和都是整数运算，
         # 范数建库时已算好；块侧某键的计数先看差异项，没有再看 BM25 词频
@@ -993,6 +1236,8 @@ class MemoryIndex:
           同分按粗筛名次——精排没意见时保留粗筛信号，不乱序；
           weight_boost 只加在最终 topN——粗筛池是机制内部产物，不算"被命中"。
 
+        导入的对话另建事件指针，命中时 event_span 给出左右块下标及两端的原文起止坐标。
+        默认排序交错取整块与事件，原文块去重。显式精排仍按原来的整块候选路径处理。
         routes：消融开关，默认 None＝三条相关性路全开（行为与不传完全一致）。传一个子集
         （如 {"bm25", "vector"}）可以只用其中几路——回归集靠它量"每一层各自贡献
         多少"，而且量的是**真实检索路径**，不是脚本自己拼一套 rank_lists 走捷径
@@ -1024,7 +1269,8 @@ class MemoryIndex:
         """共用检索排序核心；``update_weights`` 只允许主动入口传 True。"""
         routes = {"bm25", "vector", "graph"} if routes is None else set(routes)
         bm_scores = self._bm25.scores(tokenize(query))
-        vec_scores = self._vector_scores(query)
+        qv = self._query_vector(query) if self._event_vectors is not None else None
+        vec_scores = self._vector_scores(query, qv) if qv is not None else self._vector_scores(query)
         # 可靠命中门槛（2026.07.31 验收反馈：低相关也硬凑 topN，会让一次误召回
         # 越用越重）：只有词面或语义层真有分的块、以及被它们经图谱带出的关联块，
         # 才有资格进结果——RRF 只看名次不看分数，不设门槛的话零分块照样被排进
@@ -1071,6 +1317,9 @@ class MemoryIndex:
                      and (include_superseded or i not in self.superseded)
                      and (bm_admit(i) or vec_admit(i))]
         ok = set(scored_ok)
+        events = {}
+        if self._events and "vector" in routes and reranker is None:
+            events = self._event_matches(query, qv, hidden, ok)
         bm_ranks = [i for i in ranked(bm_scores) if i in ok]
         vec_ranks = [i for i in ranked(vec_scores) if i in ok and vec_rank_ok(i)]
         rank_lists, route_ks = [], []
@@ -1085,7 +1334,7 @@ class MemoryIndex:
         #   贡献(≈1/(k+1))跟整路第一名一样大，纯邻居路会让弱关联反超真命中。
         # 已知局限：真 embedding 余弦几乎恒正，"有分才算命中"的过滤在 --embed
         # 路径基本不起作用，种子退化为固定取 top graph_seeds，待真实评估再调
-        if not scored_ok:
+        if not ok and not events:
             return []   # 没有可靠命中：明确空手而归，不硬凑、不加权
         seeds = []
         for rank_list, scores in ((bm_ranks, bm_scores), (vec_ranks, vec_scores)):
@@ -1109,6 +1358,41 @@ class MemoryIndex:
         # 不设“多少分算接近”的非零阈值，也不要求模型逐句分类；主路只看当下相关性。
         # 权重存储与 +0.05 累加照旧，recall_recent 和可选精排的封顶乘子也照旧。
         fused = rrf_fuse(rank_lists, self.rrf_k, ks=route_ks)
+        # 整块排序不被局部向量改写。交错取整块与事件候选，相同来源只占一席。
+        if events:
+            local = sorted(events, key=lambda i: -events[i][2])
+            if self._event_vectors is not None:
+                # 词面差异很大的问法也保留最强纯语义候选。
+                semantic = max(events, key=lambda i: events[i][0])
+                if semantic != local[0]:
+                    local.remove(semantic)
+                    local.insert(1, semantic)
+            merged = {}
+            for k in range(max(len(fused), len(local))):
+                if k < len(fused):
+                    i, score = fused[k]
+                    merged.setdefault(i, score)
+                if k < len(local):
+                    i = local[k]
+                    merged.setdefault(i, 1 / (self.rrf_k + k + 1))
+                if len(merged) >= topN and k >= topN:
+                    break
+            # 双层覆盖仍需看到排在后面的另一层候选。
+            for i, score in fused:
+                merged.setdefault(i, score)
+            fused = list(merged.items())
+        episodes = {}
+        if events and topN >= 3 and re.search(r"[？?]|什么|怎么|哪|多少|记得|那次|当时|后来", query):
+            for hit in self.episode_candidates(query, hidden=hidden, qv=qv):
+                episodes.setdefault(hit["id"], hit)
+            # 保留原首选。事件只重排已有候选，不允许绕过可靠命中门槛。
+            if episodes and fused:
+                for position, i in enumerate(episodes, 1):
+                    j = next((j for j, row in enumerate(fused) if row[0] == i), None)
+                    if j is not None and j >= topN:
+                        fused.insert(min(position * 2 - 1, topN - 1), fused.pop(j))
+                    if position == 2:
+                        break
         if reranker is not None:
             # 精排是乘法路径，权重乘子钳到 WEIGHT_INFLUENCE_CAP（滚雪球治理的
             # 乘法侧：重排不豁免用进废退，但同样不给无上界话语权）
@@ -1131,11 +1415,18 @@ class MemoryIndex:
             "score": score,
             "weight": self.weights[idx],  # 本次排序所用的权重（+0.05 前）
         } for idx, score in fused]
+        for row in results:
+            if row["id"] in events:
+                row["event_span"] = events[row["id"]][1]
+            if row["id"] in episodes:
+                row["episode"] = episodes[row["id"]]
         if with_relevance:
             # 内部只读诊断信号：复用本次向量结果，不再发第二次 embedding 请求。
-            # 主动检索和默认候选字段保持原样，不把诊断字段暴露给模型。
+            # 相似度只供内部准入使用，不把诊断字段暴露给模型。
             for row in results:
-                row["_vector_score"] = vec_scores[row["id"]]
+                i = row["id"]
+                row["_vector_score"] = (max(vec_scores[i], events[i][0])
+                                        if i in events and self._event_vectors is not None else vec_scores[i])
         if update_weights:
             for idx, _ in fused:
                 self.weights[idx] += self.weight_boost  # 用进废退：命中即加权
@@ -1148,7 +1439,7 @@ class MemoryIndex:
         改述由宿主模型给，不在这里内置同义词表或调用模型。两条查询分别走完整的
         ``retrieve`` 生产路径，再把各自最多 ``candidate_topM`` 个候选按名次融合。
         原查询排名表放两票、改述放一票：改述能把词面错位的块带进来，但偏题时不能
-        轻易盖过原查询的精确命中（任务卡“单次改述融合检索”）。
+        轻易盖过原查询的精确命中。多条结果时为改述首选保留末位，双层覆盖优先。
 
         ``retrieve`` 会给命中块加权；这里每条内部查询后都把权重还原，最后只给真正
         返回的 topN 加一次。否则同一块被两条查询命中会一次检索加两三次权重，候选池里
@@ -1168,10 +1459,12 @@ class MemoryIndex:
         if len(cleaned) > 2:
             raise ValueError("最多只接受原查询和一个改述查询，不循环扩写")
         if len(cleaned) == 1:
-            return self.retrieve(cleaned[0], topN=topN)
+            return self.retrieve(cleaned[0], topN=topN, include_superseded=include_superseded)
 
         baseline = list(self.weights)
         rank_lists = []
+        spans = {}
+        episodes = {}
         pool_n = max(int(topN), int(candidate_topM))
         try:
             for query in cleaned:
@@ -1179,12 +1472,25 @@ class MemoryIndex:
                 rows = self.retrieve(query, topN=pool_n,
                                      include_superseded=include_superseded)
                 rank_lists.append([row["id"] for row in rows])
+                for row in rows:
+                    if "episode" in row:
+                        episodes.setdefault(row["id"], row["episode"])
+                    if "event_span" in row:
+                        spans.setdefault(row["id"], row["event_span"])
         finally:
             # 内部查询即使异常，也不能把跑到一半的候选权重留在索引上。
             self.weights[:] = baseline
 
         # 原查询两票、改述一票。rrf_fuse 自己去重并给稳定的同分顺序。
         fused = rrf_fuse([rank_lists[0], rank_lists[0], rank_lists[1]], self.rrf_k)
+        # 两票对一票会把只在改述中命中的第一名也挤出整页。保留原问首选，
+        # 在末位给改述首选一个位置；随后仍由双层覆盖规则兜底。
+        if topN >= 2 and rank_lists[1]:
+            best = rank_lists[1][0]
+            if (all(i != best for i, _ in fused[:topN])
+                    and (not rank_lists[0] or fused[topN - 1][0] != rank_lists[0][0])):
+                pos = next(j for j, (i, _) in enumerate(fused) if i == best)
+                fused.insert(topN - 1, fused.pop(pos))
         fused = self._layer_balanced(fused, topN)
         results = [{
             "id": idx,
@@ -1193,6 +1499,11 @@ class MemoryIndex:
             "score": score,
             "weight": self.weights[idx],
         } for idx, score in fused]
+        for row in results:
+            if row["id"] in spans:
+                row["event_span"] = spans[row["id"]]
+            if row["id"] in episodes:
+                row["episode"] = episodes[row["id"]]
         for idx, _ in fused:
             self.weights[idx] += self.weight_boost
         return results
@@ -2091,6 +2402,8 @@ def _file_info(p, text, mtime, date_order):
     # 自然日跟着 epoch 一起在这里定死：file_ts 可能是**精确时刻**（自生成写回块
     # 的 record_iso 标记），不再是"某日本地零点"，所以下游不能拿它反格式化出日期
     return {"text": text, "mtime": mtime, "file_ts": ts,
+            "dialogue": bool(re.match(r"# 第\d+个窗口", text)
+                             and re.search(r"^(?:assistant|user)：", text, re.M)),
             "file_date": _local_date_of(head, ts, ts_source),
             "window": parse_window_no(p.name), "layer": layer_of(p)}
 
@@ -2110,6 +2423,8 @@ def _file_chunks(p, info, date_order, window_ts, window_date):
     新块的 meta 才与全量加载给的一致）。"""
     for chunk, meta in timeline_chunks(info["text"], p.name, info["mtime"], date_order):
         meta["window"], meta["layer"] = info["window"], info["layer"]
+        if info.get("dialogue") and meta["layer"] == "timeline":
+            meta["dialogue"] = True
         source_record = _SOURCE_RECORD_RE.search(p.name) if info["layer"] == "index" else None
         # timeline 自己的内容哈希就是 recordId；索引摘要沿用文件名里的来源 recordId。
         # 没有来源标识的老 index 仍给自身哈希，兼容读取但不冒充关联正文。
@@ -2286,7 +2601,87 @@ def _build_synth(embed=False):
     return idx.build()
 
 
+def _selftest_events():
+    """只用虚构语料。短片段有语义证据，长块和查询没有共同词。"""
+    from embedding_provider import EmbeddingProvider
+
+    source = "user：出发\nassistant：" + "甲" * 630 + "\nuser：再问\nassistant：乙"
+    parts = [source[a:b] for a, b in dialogue_events(source)]
+    assert "".join(parts) == source and max(map(len, parts)) <= 320
+    assert parts[-1].startswith("user：再问")
+
+    # 同一轮跨块，下一轮在第二块中间开始，另一个文件的同名主题也不能串进来。
+    turns = MemoryIndex()
+    turns.add("user：观察什么？\nassistant：今晚对准木星。", dict(dialogue=True, chunk_index=0), "甲")
+    turns.add("最后看到了四颗卫星。\nuser：午餐呢？\nassistant：面包。",
+              dict(dialogue=True, chunk_index=1), "甲")
+    turns.add("单独的笔记。", dict(dialogue=True, chunk_index=2), "乙")
+    turns.build()
+    assert len(turns._episodes) == 3
+    hit = turns.episode_candidates("木星有多少卫星？")[0]
+    excerpt = "".join(turns.chunks[j][lo:hi] for _, j, lo, hi in turns.episode_quotes(hit))
+    assert "观察" in excerpt and "卫星" in excerpt and "午餐" not in excerpt
+    turns.superseded.add(1)
+    assert not turns.episode_candidates("木星")
+
+    class FixtureProvider(EmbeddingProvider):
+        kind = "local"
+
+        def hit_floor(self):
+            return 0.5
+
+        def _embed_raw(self, texts):
+            return [[1, 0] if len(t) <= 320 and ("星图" in t or "天文馆" in t)
+                    else [0, 1] for t in texts]
+
+    def sample(provider, cache=None):
+        index = MemoryIndex(embed=True, provider=provider, cache_path=cache)
+        for i, body in enumerate(("甲" * 720 + "星图" + "乙" * 820, "丙" * 520)):
+            index.add(body, dict(dialogue=True, chunk_index=i), path="展览")
+        index.build()
+        return index
+
+    with tempfile.TemporaryDirectory() as td:
+        cache = Path(td, "vectors.json")
+        provider = FixtureProvider("fixture")
+        idx = sample(provider, cache)
+        assert any(a != b for a, b, _, _ in idx._events)
+        count = provider.texts_embedded
+        idx = sample(provider, cache)
+        assert provider.texts_embedded == count, "重建时应复用事件向量"
+        rows = idx.retrieve_candidates("天文馆")
+        assert len(rows) == 1 and rows[0]["id"] == 0
+        assert "星图" in idx._event_text(rows[0]["event_span"])
+        assert provider.texts_embedded == count + 1 and idx.weights == [1, 1]
+        assert idx.retrieve_queries(["天文馆", "星图"])[0]["event_span"] == rows[0]["event_span"]
+        idx.episode_ranker = lambda q, texts: [float("星图" in t) for t in texts]
+        hit = idx.episode_candidates("去天文馆看什么？")[0]
+        assert hit["reranked"] and "星图" in idx._event_text(hit["event_span"])
+        idx.hidden_indices = lambda: {1}
+        assert not idx.episode_candidates("去天文馆看什么？"), "同轮部分不可见时不得补全事件"
+        idx.hidden_indices = lambda: set()
+        idx.episode_ranker = None
+        count = provider.texts_embedded
+        idx.add_incremental("新记录", {})
+        assert provider.texts_embedded == count + 1
+        idx.hidden_indices = lambda: {0}
+        assert not idx.retrieve("天文馆")
+        idx.hidden_indices = lambda: set()
+        idx.retracted = {0}
+        assert not idx.retrieve("天文馆")
+        idx.retracted.clear()
+        idx.replace_chunks({0}, [])
+        assert not idx.retrieve("天文馆"), "退场后旧坐标不能套到另一条记录上"
+        remote = FixtureProvider("remote")
+        remote.kind = "cloud"
+        assert sample(remote)._event_vectors is None and remote.texts_embedded == 2
+        unknown = FixtureProvider("unknown")
+        unknown.hit_floor = lambda: None
+        assert not sample(unknown).retrieve("天文馆"), "未标定的向量不能独立放行"
+
+
 def _selftest(embed=False):
+    _selftest_events()
     idx = _build_synth(embed=embed)
 
     # 1. 检索命中 + 元数据完整。topN 是上限不是保底（可靠命中门槛，见第 15 项）：
@@ -2753,6 +3148,20 @@ def _selftest(embed=False):
     assert idx14d.weights[0] == before14d[0] + idx14d.weight_boost \
         and idx14d.weights[1] == before14d[1], \
         "内部两次检索不能重复加权；只有最终 topN 命中块加一次"
+
+    # 原查询足以占满整页时，改述的首选仍能入选；不挤走原查询首选。
+    crowded = MemoryIndex(embed=False)
+    for n in range(7):
+        crowded.add(f"旧器材编号{n} 星图册", {})
+    crowded.add("天文镜换了目镜", {})
+    for n in range(30):
+        crowded.add(f"海边散步{n}", {})
+    crowded.build()
+    primary = crowded.retrieve_candidates("星图册", topN=5)
+    assert len(primary) == 5 and all(row["id"] != 7 for row in primary)
+    mixed = crowded.retrieve_queries(["星图册", "天文镜目镜"], topN=5)
+    assert mixed[0]["id"] == primary[0]["id"] and mixed[-1]["id"] == 7
+    assert sum(w > 1 for w in crowded.weights) == 5
 
     #      改述偏题保护：原查询精确命中 A，改述精确命中 B，原查询两票后 A 仍排前。
     idx14e = MemoryIndex(embed=False)

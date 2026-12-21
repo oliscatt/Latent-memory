@@ -38,6 +38,7 @@ memory_retrieval.MemoryIndex.recall_recent 解决"没有 query 时召回什么"�
 """
 
 import argparse
+from collections import deque
 import json
 import os
 import re
@@ -48,7 +49,7 @@ from datetime import datetime
 from pathlib import Path
 
 # 同目录模块，import 不触发各自的 CLI
-from memory_retrieval import MemoryIndex, _chunk_key  # noqa: F401
+from memory_retrieval import MemoryIndex, _chunk_key, tokenize  # noqa: F401
 from degradation_protocol import SessionStatus, degradation_signals  # noqa: F401
 from time_context import TimeContext  # noqa: F401
 from session_thread import ThreadStore, format_thread_block  # noqa: F401
@@ -148,6 +149,78 @@ def _time_label(meta, time_context=None):
     return (time_context or TimeContext.default()).label(ts)
 
 
+def dialogue_previews(index, rows, queries):
+    """主动搜索时显示命中附近的原文。只补同文件的可见相邻段，不把它当独立命中。"""
+    if not any(row["meta"].get("dialogue") for row in rows):
+        return rows
+    hidden = index.hidden_indices()
+    terms = {term for q in queries for term in tokenize(q)}
+    weights = {term: index._bm25.idf(term) for term in terms}
+    out = []
+    shown = set()
+    for row in rows:
+        meta = row["meta"]
+        if not meta.get("dialogue") or meta.get("status") != "current":
+            out.append(row)
+            continue
+        i, text = row["id"], row["text"]
+        limit = DEFAULT_MAX_ITEM_CHARS
+        if len(text) > limit:
+            # 滑窗按不同词的逆文档频率求和，重复套话不重复加分。
+            counts = {}
+            matches = deque()
+            best = score = 0.0
+            start = 0
+            for end in range(1, len(text)):
+                term = text[end-1:end+1].lower()
+                if term in weights:
+                    matches.append((end, term))
+                    counts[term] = counts.get(term, 0) + 1
+                    if counts[term] == 1:
+                        score += weights[term]
+                if matches and matches[0][0] <= end - limit + 1:
+                    _, old = matches.popleft()
+                    counts[old] -= 1
+                    if not counts[old]:
+                        score -= weights[old]
+                if matches and score > best:
+                    best = score
+                    first = matches[0][0] - 1
+                    start = max(0, min((first + end + 1 - limit) // 2, len(text) - limit))
+            # 短事件的语义命中可能与问句没有共同用词，按原文坐标居中。
+            span = row.get("event_span")
+            if span and span[0] == span[1] == i:
+                start = max(0, min((span[2] + span[3] - limit) // 2, len(text) - limit))
+            text = ("…" if start else "") + text[start:start+limit] + TRUNCATION_NOTE
+        # 边界两侧分别标明来源，避免把邻段的话归到当前记录名下。
+        for left in (i - 1, i):
+            right = left + 1
+            if left < 0 or right >= len(index.chunks) or left in shown:
+                continue
+            if not index.paths[i] or index.paths[left] != index.paths[right]:
+                continue
+            a, b = index.meta[left], index.meta[right]
+            if not (a.get("dialogue") and b.get("dialogue")
+                    and a["chunk_index"] + 1 == b["chunk_index"]):
+                continue
+            if any(j in hidden or j in index.retracted or j in index.superseded
+                   or index.meta[j].get("status") != "current" for j in (left, right)):
+                continue
+            shown.add(left)
+            text += (f"\n  【相邻原文，非独立命中】{a['record_id']} 末尾：{index.chunks[left][-160:]}"
+                     f"\n  {b['record_id']} 开头：{index.chunks[right][:160]}")
+        episode = row.get("episode")
+        if episode and all(j not in hidden and j not in index.retracted
+                           and j not in index.superseded and index.meta[j].get("status") == "current"
+                           for j, _, _ in episode["parts"]):
+            for label, j, lo, hi in index.episode_quotes(episode):
+                quote = index.chunks[j][lo:hi].strip()
+                if quote and quote not in text:
+                    text += f"\n  【同轮{label}·{index.meta[j]['record_id']}】{quote}"
+        out.append(dict(row, preview=text))
+    return out
+
+
 def format_recall_block(results, max_item_chars=DEFAULT_MAX_ITEM_CHARS, time_context=None):
     """recall_recent 结果 → 可直接注入 context 的文本块，每条带发生日期。
     单条超 max_item_chars 就截断并标注（传 None 关闭截断）。
@@ -178,7 +251,8 @@ def format_recall_block(results, max_item_chars=DEFAULT_MAX_ITEM_CHARS, time_con
             relation.append(f"superseded_by={meta['superseded_by']}")
         tag = "·".join(x for x in (_time_label(meta, time_context), head,
                                   " ".join(relation)) if x)
-        lines.append(f"- [{tag}] {_clip(r['text'], max_item_chars)}")
+        body = r.get("preview") or _clip(r["text"], max_item_chars)
+        lines.append(f"- [{tag}] {body}")
     return "\n".join(lines)
 
 
@@ -331,6 +405,30 @@ class SessionRecall:
 # ---------- selftest（合成数据，全部虚构） ----------
 
 def _selftest():
+    # 虚构导入：定位中段，显示跨块衔接，邻段不加权，不跨文件或绕过隐藏规则。
+    chat = MemoryIndex(embed=False)
+    for n, body in enumerate(("前一段结尾", "甲" * 700 + "深海展厅" + "乙" * 700, "后一段开头")):
+        chat.add(body, dict(dialogue=True, status="current", chunk_index=n,
+                            record_id=str(n)), path="同一窗口")
+    chat.build()
+    hit = dict(id=1, text=chat.chunks[1], meta=chat.meta[1])
+
+    def preview():
+        return format_recall_block(dialogue_previews(chat, [hit], ["深海展厅"]))
+
+    assert "深海展厅" in preview() and "前一段结尾" in preview() and "后一段开头" in preview()
+    semantic_hit = dict(hit, event_span=(1, 1, 640, 960))
+    assert "深海展厅" in format_recall_block(dialogue_previews(chat, [semantic_hit], ["海洋馆"]))
+    assert chat.weights == [1.0] * 3 and "preview" not in hit
+    chat.paths[0] = "另一窗口"
+    chat.hidden_indices = lambda: {2}
+    assert "前一段结尾" not in preview() and "后一段开头" not in preview()
+    chat.paths[0] = chat.paths[1]
+    chat.hidden_indices = lambda: set()
+    chat.retracted = {0}
+    chat.superseded = {2}
+    assert "前一段结尾" not in preview() and "后一段开头" not in preview()
+
     DAY = 86400.0
     now = 1_800_000_000.0  # 固定时刻，不依赖真实时钟
 

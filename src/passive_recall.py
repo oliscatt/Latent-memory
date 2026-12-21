@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1154,6 +1155,18 @@ class PassiveRecallService:
                 expanded.append({"start": start, "end": end,
                                  "signature": _digest(excerpt)})
             record["ranges"] = expanded
+        elif row.get("event_span"):
+            # 没有更具体的词面锚点或人工范围时，沿用事件坐标。只取本条获准的原文。
+            left, right, lo, hi = row["event_span"]
+            start = lo if row["id"] == left else 0
+            end = hi if row["id"] == right else len(row["text"])
+            if row["id"] in (left, right) and 0 <= start < end <= len(row["text"]):
+                record["ranges"] = [{"start": start, "end": end}]
+        if not ranges and row.get("_query"):
+            focus = self._dialogue_focus(row, record["ranges"])
+            if focus:
+                record["ranges"] = focus
+                row["_focused"] = True
         # 路A：无论范围来自 source_ranges 还是 describe_record 默认整段，都按字节封顶后再
         # 算 revision——超长 record 不再整块撞宿主单条上限被丢，至少浮现前段。
         record["ranges"] = _cap_ranges_by_bytes(
@@ -1173,6 +1186,57 @@ class PassiveRecallService:
                 "ranges": record["ranges"],
             })
         return record
+
+    def _dialogue_focus(self, row, ranges):
+        """对话记录的一轮常把两处证据隔着大段铺垫。连续截取会把预算花在铺垫上，
+        所以在已准入记录、与原范围重叠最多的那一轮里按行重排，按分数装入至多三行，
+        总字节不超过单条上限。不设分数门槛：准入已在前面完成，这里只决定同一轮里给哪几行。"""
+        ranker = getattr(self.index, "episode_ranker", None)
+        if ranker is None or not (row.get("meta") or {}).get("dialogue") or not ranges:
+            return None
+        text = row["text"]
+        lo = min(part["start"] for part in ranges)
+        hi = max(part["end"] for part in ranges)
+        turns = [(start, end) for parts in getattr(self.index, "_episodes", ())
+                 for i, start, end in parts if i == row["id"]]
+        bounds = max(turns, key=lambda b: min(b[1], hi) - max(b[0], lo), default=None)
+        if bounds is None or min(bounds[1], hi) <= max(bounds[0], lo):
+            return None
+        if len(text[bounds[0]:bounds[1]].encode("utf-8")) <= self.max_piece_bytes:
+            # 整轮放得下就不挑行，和不开重排时交出的范围一致；只有长回复会被截断时才聚焦。
+            return None
+        lines = [(bounds[0] + m.start(), bounds[0] + m.end())
+                 for m in re.finditer(r"[^\n]+", text[bounds[0]:bounds[1]]) if m.group().strip()]
+        if len(lines) < 2:
+            return None
+        if len(lines) > 16:
+            # 长轮次先按问句区分性字的覆盖粗筛到 16 行，再交给重排，控制发送前的等待。
+            # ponytail: 和问句没有共同字的纯语义行会在粗筛里丢掉；要补时改用事件向量预筛。
+            df = getattr(self.index, "_event_df", {})
+            weight = {c: 1 / (1 + df.get(c, 0)) for c in set(row["_query"].lower()) if c.isalnum()}
+            keep = sorted(range(len(lines)), key=lambda n: -sum(
+                w for c, w in weight.items() if c in text[lines[n][0]:lines[n][1]].lower()))[:16]
+            lines = [lines[n] for n in sorted(keep)]
+        scores = ranker(row["_query"], [text[s:e] for s, e in lines])
+        if len(scores) != len(lines) or not all(math.isfinite(x) for x in scores):
+            return None
+        chosen, remaining = [], self.max_piece_bytes
+        for n in sorted(range(len(lines)), key=lambda n: -scores[n]):
+            size = len(text[lines[n][0]:lines[n][1]].encode("utf-8"))
+            if size <= remaining or not chosen:
+                chosen.append(n)
+                remaining -= size
+            if len(chosen) == 3 or remaining <= 0:
+                break
+        focus = _cap_ranges_by_bytes(
+            text, [{"start": lines[n][0], "end": lines[n][1]} for n in sorted(chosen)],
+            self.max_piece_bytes)
+        # 原范围里看得见的主题词，聚焦后一个都不能少；少了就沿用原范围，不拿准入依据换新行。
+        before = self._safe_excerpt(text, ranges)
+        after = self._safe_excerpt(text, focus)
+        if any(term in before and term not in after for term in row.get("_topics") or ()):
+            return None
+        return focus
 
     @staticmethod
     def _safe_excerpt(text, ranges):
@@ -1460,6 +1524,42 @@ class PassiveRecallService:
                 if any(normalized_input == _canonical(term) for term in
                        (metadata.get(_chunk_key(row["text"])) or {})
                        .get("short_trigger_terms") or ())}
+        episode_path = False
+        if (not qualified and not licensed and not hot and not rare and scope == "general"
+                and getattr(self.index, "_episodes", None)
+                and getattr(self.index, "episode_ranker", None)
+                and re.search(r"那次|那回|当时|记得|后来|了什么|怎么|多少|哪里|哪种|[？?]", user_input)
+                and not re.search(r"不是|别提|不要|不对|记错|没有过", user_input)):
+            # 明确回忆问题才能按事件补查。保留原有授权、范围、时效、冲突和宿主核对。
+            # 自动浮现在每轮发送前执行，只做一个批次，更多候选由主动检索处理。
+            hits = self.index.episode_candidates(user_input, top_n=2, pool_size=4)
+            if hits:
+                hit = hits[0]
+                a, b, lo, hi = hit["event_span"]
+                excerpt = self.index._event_text(hit["event_span"])
+                anchors = [term for term in topic_fragments if term not in _GENERIC_ANCHORS
+                           and _term_span(excerpt, term) is not None]
+                if (hit.get("reranked") and hit["score"] > 0 and anchors
+                        and self.index.vec_calibrated and hit["similarity"] > self.index.vec_floor
+                        and (len(hits) == 1 or hit["score"] > hits[1]["score"])
+                        and all(_chunk_key(self.index.chunks[j]) not in known_metadata
+                                for j, _, _ in hit["parts"])):
+                    # 自动浮现的预算比主动查找小。命中轮内衔接处时，两侧各保留短引文，
+                    # 避免第一段占满预算；整组仍需逐一通过时效、范围与来源检查。
+                    parts = hit["parts"]
+                    if a == b:
+                        pos = next(j for j, part in enumerate(parts) if part[0] == a)
+                        if hi == len(self.index.chunks[a]) and pos + 1 < len(parts):
+                            b, _, hi = parts[pos + 1]
+                        elif lo == 0 and pos:
+                            a, lo, _ = parts[pos - 1]
+                    if a != b:
+                        lo = max(lo, len(self.index.chunks[a]) - 110)
+                        hi = min(hi, 110)
+                    rows = [dict(id=i, text=self.index.chunks[i], meta=self.index.meta[i],
+                                 event_span=(a, b, lo, hi)) for i in dict.fromkeys((a, b))]
+                    qualified = {a, b}
+                    episode_path = True
         if not rows:
             response = {"status": "empty", "deliveryId": delivery_id,
                         "wireVersion": WIRE_VERSION, "policyVersion": POLICY_VERSION,
@@ -1511,6 +1611,9 @@ class PassiveRecallService:
                         normalized_input == _canonical(term)
                         for term in item.get("short_trigger_terms") or ()):
                     continue
+            # 对话记录按本轮问句挑同一轮里的两行，冲突核对与交付用同一套范围。
+            row["_query"] = user_input
+            row["_topics"] = topic_fragments
             eligible.append((row, item))
 
         # 保留共享检索顺序；元数据只作安全准入，不再重排。
@@ -1556,6 +1659,14 @@ class PassiveRecallService:
         # 整组最多两条；不删除必要背景后假装证据完整，也不为凑数后排补位。
         row, item = eligible[0]
         records, dependencies = self._candidate_dependencies(row, item, row.get("_anchor", rare))
+        if episode_path and len(rows) == 2:
+            if len(eligible) != 2:
+                return self._remember_request(request_key, fingerprint, {
+                    "status": "empty", "deliveryId": delivery_id, "wireVersion": WIRE_VERSION,
+                    "policyVersion": POLICY_VERSION, "reasonCodes": ["no_reliable_candidate"]})
+            extra, deps = self._candidate_dependencies(*eligible[1])
+            records.extend(extra)
+            dependencies.extend(deps)
         qualified_ids = {_chunk_key(row["text"]) for row in rows if row["id"] in qualified}
         if len(records) > 2 or any(r["recordId"] not in qualified_ids for r in records):
             response = {"status": "empty", "deliveryId": delivery_id,
@@ -1573,6 +1684,11 @@ class PassiveRecallService:
             return self._remember_request(request_key, fingerprint, response)
         assembly_version = _digest(dependencies)
         reasons = [gate_reason, "visibility_unknown"] if context_evidence is None else [gate_reason]
+        if episode_path:
+            reasons.append("dialogue_episode")
+        if any(row.get("_focused") for row, _ in eligible):
+            # 宿主只对按行聚焦过的对话证据启用实词全部落地的核对；默认关闭重排时不出现。
+            reasons.append("dialogue_focus")
         response = {"status": "candidate", "deliveryId": delivery_id,
                     "wireVersion": WIRE_VERSION, "policyVersion": POLICY_VERSION,
                     "assemblyPolicyVersion": ASSEMBLY_POLICY_VERSION,
@@ -2419,6 +2535,38 @@ def _selftest():
               {"source": "w02.md", "heading": "咖啡机", "chunk_index": 0})
     index.build()
     service = PassiveRecallService(index, max_candidates=1)
+    # 没有锚点时，长段中间的命中不能被开头挤掉。跨段不能读取另一条未获准的原文。
+    event_row = {"text": "序" * 900 + "木星观测" + "尾" * 600, "id": 3,
+                 "meta": {}, "event_span": (3, 3, 900, 904)}
+    assert service._descriptor(event_row)["ranges"] == [
+        {"start": 900, "end": 904, "signature": _digest("木星观测")}]
+    event_row["event_span"] = (3, 4, 1494, 40)
+    assert service._descriptor(event_row)["ranges"][0]["start"] == 1494
+    # 开启重排时，同一轮首尾两处证据隔着铺垫也要一起交付，不跨到下一轮。
+    talk = MemoryIndex()
+    talk.add("# 第1个窗口\n\nuser：陶艺课怎样？\nassistant：老师姓韦。\n" + "铺垫。\n" * 300
+             + "第一件作品是茶杯。\nuser：别的事\nassistant：作品展在周日。",
+             {"dialogue": True, "chunk_index": 0}, "对话")
+    talk.build()
+    talk.episode_ranker = lambda q, texts: [float(("姓" in t) + ("作品" in t)) for t in texts]
+    focus = PassiveRecallService(talk)
+    row = {"id": 0, "text": talk.chunks[0], "meta": talk.meta[0], "_query": "陶艺课老师和作品？"}
+    got = focus._safe_excerpt(row["text"], focus._descriptor(row, anchor="陶艺")["ranges"])
+    assert "老师姓韦" in got and "茶杯" in got and "作品展" not in got, got
+    # 整轮放得下的普通回复不挑行，范围和不开重排时一样。
+    short = MemoryIndex()
+    short.add("user：陶艺课怎样？\nassistant：老师姓韦。\n铺垫。\n作品是茶杯。",
+              {"dialogue": True, "chunk_index": 0}, "对话")
+    short.build()
+    short.episode_ranker = lambda q, texts: [float("茶杯" in t) for t in texts]
+    srow = {"id": 0, "text": short.chunks[0], "meta": short.meta[0], "_query": "作品是什么？"}
+    plain = PassiveRecallService(short)._descriptor(dict(srow, _query=None), anchor="陶艺")["ranges"]
+    assert PassiveRecallService(short)._descriptor(srow, anchor="陶艺")["ranges"] == plain
+    # 重排挑的行丢了原范围里的主题词时，沿用原范围。
+    row["_topics"] = ("陶艺",)
+    talk.episode_ranker = lambda q, texts: [float("茶杯" in t) - ("陶艺" in t) for t in texts]
+    got = focus._safe_excerpt(row["text"], focus._descriptor(row, anchor="陶艺")["ranges"])
+    assert "陶艺" in got and "茶杯" not in got, got
 
     before = list(index.weights)
     candidate = service.candidate({"userInput": "纸箱飞船", "turn": {

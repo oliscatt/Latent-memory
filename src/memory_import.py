@@ -4,8 +4,8 @@
 任务卡"通用导入翻译器层"）。
 
 中间标准格式一个：MemoryEntry {时间戳, 说话人, 文本, 标签?}（设计笔记 原设想）。
-翻译器六个（⚠ 原文写「四个」，Claude memories.json 与 projects/*.json 两支加进来时
-这行没跟着改；selftest 打印那行写的一直是六个），各来源 → 统一中间格式：
+各来源 → 统一中间格式：
+  parse_chat_history     chat_history_数字 单会话备份（内层消息数组，毫秒时间戳）
   parse_chatgpt_export   ChatGPT conversations.json（mapping 树，沿 current_node
                          回溯取当前分支——编辑重发产生的废弃分支不混进来）
   parse_claude_export    Claude 导出 json（chat_messages 列表，ISO 时间戳）
@@ -45,7 +45,7 @@
      Kelivo、Operit 三家导出的 json 都能被 load_any 认出并正常建库起服务**——
      所以"认不认得出"这一格不再空着。
      ⚠ **但"起得来"不等于"字段语义对"，这两件事这里刻意分开记**：load_any 的分发
-     是**按顶层键嗅探**（mapping / chat_messages / conversations_memory / docs），
+     是**按顶层键嗅探**（例如 mapping / chat_messages / conversations_memory / docs），
      键匹配上就会进对应翻译器；说话人枚举归一得对不对、时间戳形状认得对不对、
      空消息该不该跳，嗅探一概不管。上面第 1 条 Claude 那家敢写"已核对"，
      是因为真做过两轮字段级比对并留了具体数字（12 对话、2153 条消息、396 块）。
@@ -86,7 +86,7 @@ DEFAULT_MAX_CHARS = 800
 class MemoryEntry:
     """中间标准格式（设计笔记"通用导入"：{时间戳, 说话人, 文本, 标签?}）。
     timestamp 是 epoch 秒或 None；speaker 叙事体语料（timeline）为空串；
-    tags 第一个元素约定为来源（chatgpt/claude/chatlog/timeline）。
+    tags 第一个元素约定为来源（chatgpt/claude/chatlog/timeline/chat_history）。
 
     ⚠ **`timestamp_source` 不是装饰，是「这个时间戳能不能拿来下结论」**
     （2026.08.04 审查侧黑盒抓到）：timeline 那条链的时间戳有优先级
@@ -201,6 +201,35 @@ def parse_claude_memories(data):
     return entries
 
 
+def parse_chat_history(raw):
+    """单会话备份的消息数组有时被再次编码为 JSON。只读取文本和已有的媒体说明。"""
+    messages = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(messages, list):
+        raise ValueError("聊天备份内层应为消息数组")
+    entries = []
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            raise ValueError(f"聊天备份第 {i + 1} 项应为消息对象")
+        role, ts = msg.get("role"), msg.get("ts")
+        if i == 0 and "role" not in msg and "ts" not in msg:
+            role, timestamp = "", None
+        elif role in ("user", "assistant") and type(ts) is int and 10**12 <= ts < 10**13:
+            timestamp = ts / 1000
+        else:
+            raise ValueError(f"聊天备份第 {i + 1} 项角色或毫秒时间戳无效")
+        text = msg.get("content", "")
+        if not isinstance(text, str):
+            raise ValueError(f"聊天备份第 {i + 1} 项正文应为字符串")
+        text = text.strip()
+        for key in ("voiceText", "imageCaption", "photoCaption"):
+            value = msg.get(key)
+            if isinstance(value, str) and value.strip() and value.strip() not in text:
+                text = (text + "\n" + value.strip()).strip()
+        if text:
+            entries.append(MemoryEntry(text, role, timestamp, ("chat_history",)))
+    return entries
+
+
 # ---------- 翻译器三：通用逐行聊天文本 ----------
 
 _LINE_TS_RE = re.compile(
@@ -284,6 +313,13 @@ def entries_to_index(entries, embed=False, gap_seconds=DEFAULT_GAP_SECONDS,
         buf, buf_ts, size = [], None, 0
 
     for e in entries:
+        # 备份开头的无日期说明单独成块，避免继承第一轮消息的时间。
+        if e.tags == ("chat_history",) and e.timestamp is None:
+            flush()
+            buf.append(e.text)
+            flush()
+            last_ts = None
+            continue
         line = f"{e.speaker}：{e.text}" if e.speaker else e.text
         gap = (e.timestamp is not None and last_ts is not None
                and e.timestamp - last_ts > gap_seconds)
@@ -314,6 +350,12 @@ def load_any(path):
     raw = p.read_text(encoding="utf-8")
     if p.suffix.lower() == ".json":
         data = json.loads(raw)
+        if isinstance(data, dict):
+            histories = [k for k in data if re.fullmatch(r"chat_history_[0-9]+", k)]
+            if len(histories) > 1:
+                raise ValueError("聊天备份包含多个会话，请按会话分别导入")
+            if histories:
+                return parse_chat_history(data[histories[0]])
         sample = data[0] if isinstance(data, list) and data else data
         if isinstance(sample, dict) and "mapping" in sample:
             return parse_chatgpt_export(data)
@@ -324,7 +366,7 @@ def load_any(path):
         if isinstance(sample, dict) and isinstance(sample.get("docs"), list):
             return parse_claude_project(data)
         raise ValueError(f"认不出的 json 导出结构：{path}"
-                         "（mapping / chat_messages / conversations_memory / docs 都没有）")
+                         "（缺少 mapping / chat_messages / conversations_memory / docs / chat_history_数字）")
     if p.suffix.lower() in (".md", ".markdown"):
         return parse_markdown_timeline(raw, p.name, p.stat().st_mtime)
     return parse_line_chat(raw)
@@ -598,6 +640,36 @@ def _selftest():
         except ValueError:
             pass
 
+    # 单会话备份只用虚构材料。已总结标记不应过滤原文，媒体说明不重复。
+    with tempfile.TemporaryDirectory() as td:
+        backup = Path(td, "test.json")
+        messages = [{"content": "展览说明"},
+                    {"role": "user", "ts": 1700000000123, "content": "铜制日晷",
+                     "imageCaption": "铜制日晷", "summarized": True},
+                    {"role": "assistant", "ts": 1700000001000, "content": "",
+                     "voiceText": "东侧展厅", "photoCaption": "蓝色展台",
+                     "imageUrl": "不应导入"}]
+        for raw in (messages, json.dumps(messages)):
+            backup.write_text(json.dumps({"chat_history_7": raw}), encoding="utf-8")
+            got = load_any(backup)
+            assert got[0] == MemoryEntry("展览说明", tags=("chat_history",))
+            assert got[1].timestamp == 1700000000.123
+            assert entries_to_turns(got) == [("user", "铜制日晷"), ("assistant", "东侧展厅\n蓝色展台")]
+            index = entries_to_index(got)
+            assert "timestamp" not in index.meta[0]
+            assert index.retrieve("日晷", topN=1)[0]["id"] == 1
+            assert index.recall_recent(topN=1, now=1700000002)[0]["id"] == 1
+        for bad in ({"chat_history_1": "["}, {"chat_history_1": {}},
+                    {"chat_history_1": [], "chat_history_2": []},
+                    {"chat_history_1": [{"role": "user", "ts": 1700000000, "content": "秒"}]},
+                    {"chat_history_1": [messages[1], messages[0]]}):
+            backup.write_text(json.dumps(bad), encoding="utf-8")
+            try:
+                load_any(backup)
+            except ValueError:
+                continue
+            raise AssertionError("异常备份不应静默通过")
+
     # 9. 空输入兜底：不崩，空进空出
     assert parse_line_chat("") == [] and entries_to_turns([]) == []
     empty = entries_to_index([])
@@ -749,7 +821,7 @@ def _selftest():
                 f"抬头说 0 条、下面说「有 1 条带时间戳」，同一屏两个数打架：{out5}"
             assert rc5 == 0, "只有 mtime 不是错（是语料本身没日期），只报不红"
 
-    print("selftest ok（13项断言：六个翻译器 / 两个消费方真接上 / 分发与兜底 / "
+    print("selftest ok（导入翻译器 / 两个消费方真接上 / 分发与兜底 / "
           "CLI 入口把 stdout 锁成 UTF-8（⚠ 变异要在 PYTHONIOENCODING=gbk 下跑，"
           "默认 UTF-8 的机器上这条恒真）/ --stats 吃目录且报得出旧快照（⚠ 含：落 mtime 的时间戳不参与「最新停在哪天」、解析出 0 条的文件要点名报出））")
 

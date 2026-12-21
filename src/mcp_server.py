@@ -91,7 +91,7 @@ from embedding_provider import resolve_provider
 # 切块下界与体检的切块成色检查**共用同一个判据**，不各抄一份
 from chunking_experiment import chunk_body as _chunk_body, chunk_heading
 from session_recall import (SessionRecall, format_recall_block, SELF_CHECK_FOOTER,  # noqa: F401
-                            RECALL_LOG_FILENAME)
+                            RECALL_LOG_FILENAME, dialogue_previews)
 from session_thread import ThreadStore, close_thread
 from unresolved_state import (FILENAME as UNRESOLVED_FILENAME, UnresolvedRequestError,
                               UnresolvedStore, UnresolvedStoreError, source_record_ids,
@@ -1463,7 +1463,8 @@ class MemoryServer:
         # 模型拿去圆"，而这个判断只有读到内容的模型能下——机制层负责把不确定性
         # 摆到台面上，不负责替它拒绝。
         # 拼接走 annotate_block（库函数），外壳仍然只是转发+组合调用，不自己拼字符串
-        text = annotate_block(format_recall_block(results, time_context=self.time_context),
+        previews = dialogue_previews(self.index, results, queries)
+        text = annotate_block(format_recall_block(previews, time_context=self.time_context),
                               miss_rate)
         if self.passive is None:
             return text
@@ -4482,7 +4483,7 @@ def _selftest_duplicate_records(now=1_800_000_000.0):
                                        "current_state": "虚构验证数据"}, now + 11)
         assert again["isError"] is False and "bodyStatus=duplicate" in text(again) \
             and first_id in text(again), text(again)
-        # 按 recordId 读全文：长记录检索只给前 500 字，带 recordId 要回整条、不截断
+        # 按 recordId 读全文：普通写回长记录展示开头，带 recordId 要回整条、不截断
         long_tail = "虚构验证长记录结尾在这里"
         long_rec = call("latent_append", {"text": "虚构验证：长记录开头。" + "铺垫的话。" * 150 + long_tail,
                                           "current_state": "虚构验证数据"}, now + 12)
