@@ -275,6 +275,27 @@ def run_persona_compiler_cases():
                    for warning in thin_preview["warnings"]), \
             "稀薄材料应保留 warning，但仍能走到 ship"
 
+        # #75：--corpus 指向单个文件时，inspect／extract 认、ship 却要目录——
+        # 原先走不到出货。现在 ship 自动按导入处理，写进 <产出目录>/memory。
+        single_root = base / "case-single-file"
+        _, single_ship = _compile_v2_case(single_root, None, thin_file, thin_payload)
+        assert "是单个文件" in single_ship.stdout, single_ship.stdout
+        assert list((single_root / "memory").rglob("*.md")), "单文件语料应被导入进产出目录"
+        single_cfg = (single_root / "mcp-config.json").read_text(encoding="utf-8")
+        assert str((single_root / "memory").resolve()) in single_cfg \
+            or str(single_root / "memory") in single_cfg, single_cfg
+        # 认不出的单文件：给能照着做的报错，不抛 traceback
+        bad_file = base / "bad-corpus.json"
+        bad_file.write_text(json.dumps({"x": 1}), encoding="utf-8")
+        bad_root = base / "case-single-bad"
+        try:
+            _compile_v2_case(bad_root, None, bad_file, {"items": [], "source_accounting": [{
+                "source_ref": str(bad_file.resolve()), "no_supported_candidate": True}]})
+        except AssertionError as exc:
+            assert "导入认不出它" in str(exc) and "Traceback" not in str(exc), exc
+        else:
+            raise AssertionError("认不出的单文件语料不该出货")
+
         # 5. v1 升级：磁盘手改内容只能经显式迁移选择成为最高权重原人格。
         migration_root = base / "case-migration"
         migration_root.mkdir()

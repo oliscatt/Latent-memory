@@ -6059,9 +6059,16 @@ def shipping_issues(state, persona_markdown, manifest):
         known = {str(path) for path in manifest.corpus_files}
         accounted = {str(record.get("source_ref"))
                      for record in state.get("source_accounting", [])}
-        if known - accounted:
+        unaccounted = sorted(known - accounted)
+        if unaccounted:
+            # 列出是哪几个、提示 --corpus 要跟 inspect 时一致（#75：ship 给了 `~/`，
+            # 整个 home 被递归算成来源，只报一句「仍有来源未交代」让人无从下手）
             issues.append(CompileIssue(
-                "SOURCE_ACCOUNTING_INCOMPLETE", "blocking", "仍有输入来源未被候选结果交代"))
+                "SOURCE_ACCOUNTING_INCOMPLETE", "blocking",
+                f"仍有 {len(unaccounted)} 个输入来源未被候选结果交代："
+                + "；".join(unaccounted[:3]) + ("…" if len(unaccounted) > 3 else "")
+                + "。ship 的 --corpus 要跟 inspect 时给的是同一个路径（给目录会递归"
+                  "算进目录下每个文件）；不确定就别传 --corpus，沿用 inspect 记下的那个"))
         for item in items:
             if item.source_type == "corpus" and item.source_ref not in known:
                 issues.append(CompileIssue(
@@ -6475,7 +6482,7 @@ def _step_ship_v2(args, state):
     client, switched = resolve_client(args.client, state.get("client"))
     if switched:
         print(switched + "\n")
-    entries = _load_ship_entries(args)
+    entries = _load_ship_entries(args, corpus_path)
     active_corpus = None if args.import_path else corpus_path
     try:
         paths = write_bundle(
@@ -6548,7 +6555,7 @@ def _step_ship_direct(args, state):
         print(switched + "\n")
     if args.timezone:
         state["timezone"] = args.timezone
-    entries = _load_ship_entries(args)
+    entries = _load_ship_entries(args, corpus_path)
     active_corpus = None if args.import_path else corpus_path
     try:
         paths = write_bundle(
@@ -6809,10 +6816,34 @@ def _corpus_overwrite_mode(args):
     return "block"
 
 
-def _load_ship_entries(args):
-    """三条 ship 共用的显式导入入口；不传 --import 就保持语料只读。"""
+def _load_ship_entries(args, corpus_path=None):
+    """三条 ship 共用的导入入口；不传 --import 就保持语料只读。
+
+    ⚠ **语料是单个文件、又没给 --import 时，自动按导入处理**（#75，2026.12.21）：
+    inspect／extract 认单个导出文件，ship 却要 `--corpus` 是 MCP 读的记忆库目录
+    （`write_bundle` 拦「不是目录」）——两头各自都对，接起来就是一条走不到出货的路。
+    单个文件本来就当不了记忆库，唯一说得通的去处是导入进 `<产出目录>/memory`，
+    所以直接走 --import 那条，并把这件事打到屏幕上。来源对账照旧按 inspect 记下的
+    那个文件核，不受影响。"""
+    auto = (not args.import_path and corpus_path is not None
+            and Path(corpus_path).is_file())
+    if auto:
+        args.import_path = str(corpus_path)
+        print(f"【导入】语料 {corpus_path} 是单个文件，当不了记忆库目录；"
+              "按 --import 处理，写进 <产出目录>/memory。")
     if not args.import_path:
         return None
+    if auto:
+        from memory_import import load_any
+        try:
+            entries = load_any(args.import_path)
+        except ValueError as exc:
+            raise SystemExit(
+                f"不出货：语料 {corpus_path} 是单个文件，只能按导入处理，但导入认不出它："
+                f"{exc}。把它转成支持的导出格式，或者放进一个专用目录、"
+                "重跑 inspect 时 --corpus 指向那个目录。")
+        print(f"【导入】{args.import_path} → {len(entries)} 条")
+        return entries
     from memory_import import load_any
     entries = load_any(args.import_path)
     print(f"【导入】{args.import_path} → {len(entries)} 条")
@@ -6836,7 +6867,7 @@ def _step_ship(args, state):
     if args.timezone:
         state["timezone"] = args.timezone
     persona, _ = _rebuild(state)
-    entries = _load_ship_entries(args)
+    entries = _load_ship_entries(args, args.corpus)
     active_corpus = None if args.import_path else args.corpus
     client, switched = resolve_client(args.client, state.get("client"))
     if switched:
