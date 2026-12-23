@@ -57,7 +57,7 @@ class NoteStore:
         if self.path is None or not self.path.exists():
             return [], []
         try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
+            lines = self.path.read_text(encoding="utf-8").split("\n")
         except (OSError, UnicodeError) as exc:
             raise NoteStoreError(f"{self.path} 无法读取（{type(exc).__name__}）") from None
         events, bad = [], []

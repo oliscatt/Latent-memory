@@ -136,7 +136,8 @@ class FactIndex:
         rows, by_id = [], {}
         for path in self._files():
             rel = path.relative_to(self.path).as_posix() if self.path.is_dir() else path.name
-            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+            # 一行一条 JSON 只按 \n 切：splitlines() 把 U+2028、U+0085 这类也算换行，正文里带一个就断在半截、服务起不来
+            for n, line in enumerate(path.read_text(encoding="utf-8").split("\n")):
                 if not line.strip():
                     continue
                 item = json.loads(line)
@@ -231,7 +232,10 @@ class FactIndex:
         rows, _by_id, vectors = self._snapshot
         if vectors is None or self.provider is None or not self.ready:
             return None
-        qv = _unit(self.provider.embed([query], is_query=True)[0])
+        try:
+            qv = _unit(self.provider.embed([query], is_query=True)[0])
+        except (OSError, ValueError):
+            return None          # 云端限速/断网：同“没有向量”，调用方回 fact_no_embedding
         scored = [(_dot(vec, qv), row["id"]) for vec, row in zip(vectors, rows)
                   if not exclude(row)]
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -488,7 +492,7 @@ class FactBackfill:
                 raise ValueError(f"还有 {len(left)} 块没拆，先用 next／submit 拆完再 finish")
             rows = []
             if self.staged_path.is_file():
-                rows = [json.loads(line) for line in self.staged_path.read_text(encoding="utf-8").splitlines()
+                rows = [json.loads(line) for line in self.staged_path.read_text(encoding="utf-8").split("\n")
                         if line.strip()]
             processed = set(done)
             kept, dups = dedup_facts(rows) if rows else ([], [])

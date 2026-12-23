@@ -2235,7 +2235,8 @@ def __selftest_coverage_body():
         assert ask(second)["status"] == "empty", "零向量档实质词一个没覆盖，只降主题不该放行"
     # 已标定向量：第二道门看原句向量、不看词，只降主题就够。
     index.embed, index.vec_calibrated, index.vec_floor = True, True, 0.44
-    index._vector_scores = lambda query: [0.6, 0.0, 0.0]
+    index._query_vector = lambda query: [1.0]     # 假提供方：分数由下面的 _vector_scores 给
+    index._vector_scores = lambda query, qv=None: [0.6, 0.0, 0.0]
     with _gates_pinned():
         assert ask(second)["status"] == "empty" and ask(fourth)["status"] == "empty", \
             "向量档 1.0 下主题缺一个照样拦"
@@ -2319,11 +2320,12 @@ def __selftest_topic_admission_body():
     index.embed = True
     index.vec_calibrated = True
     index.vec_floor = 0.44
-    index._vector_scores = lambda query: [0.0, 0.43, 0.0]
+    index._query_vector = lambda query: [1.0]     # 假提供方：分数由下面的 _vector_scores 给
+    index._vector_scores = lambda query, qv=None: [0.0, 0.43, 0.0]
     assert ask("青铜", 11)["status"] == "empty", "词面命中不能绕过语义底线"
-    index._vector_scores = lambda query: [0.0, 0.45, 0.0]
+    index._vector_scores = lambda query, qv=None: [0.0, 0.45, 0.0]
     assert ask("青铜", 12)["status"] == "ready", "主题与语义均合格应放行"
-    index._vector_scores = lambda query: [0.0, 0.45 if query == "青铜" else 0.43, 0.0]
+    index._vector_scores = lambda query, qv=None: [0.0, 0.45 if query == "青铜" else 0.43, 0.0]
     assert ask("青铜样品", 13)["status"] == "ready", "多主题用主主题排序，附加主题作硬约束"
     assert ask("青铜陶瓷", 14)["status"] == "empty", "主主题命中不豁免其它主题缺失"
     print("selftest 主题准入：通过（泛词拒绝、同核前三、主题命中、语义底线、只读、字节）")
@@ -2356,7 +2358,8 @@ def __selftest_rare_path_body():
         _ADMISSION_POLICY["rare_word_tags"] = None  # 夹具只测频率机制，词性限制另见下
         # 模拟已标定的向量门：分数全低于门槛，证明稀有词路径不过向量门。
         index.embed, index.vec_calibrated, index.vec_floor = True, True, 0.44
-        index._vector_scores = lambda query: [0.10] * len(texts)
+        index._query_vector = lambda query: [1.0]     # 假提供方：分数由下面的 _vector_scores 给
+        index._vector_scores = lambda query, qv=None: [0.10] * len(texts)
         index.prime_query_vectors = lambda queries: None
         index.clear_primed_query_vectors = lambda: None
         assert _rare_topic(("青瓷湾",), index) == "青瓷湾" or _rare_topic(("青瓷",), index)

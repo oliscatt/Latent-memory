@@ -210,6 +210,12 @@ def has_current_intent(query):
 _dot = getattr(math, "sumprod", None) or (lambda a, b: sum(x * y for x, y in zip(a, b)))
 
 
+def _warn_query_embed(err):
+    """查询向量没算出来时打一行 stderr（不含查询原文），方便宿主从日志里看到在退回字面。"""
+    print(f"[latent] 查询向量没算出来（{type(err).__name__}: {getattr(err, 'code', '') or err}），这次只按字面检索",
+          file=sys.stderr, flush=True)
+
+
 def tokenize(text: str):
     """BM25 用的中文零依赖分词：清标点/空白后取字符 bigram 当词。"""
     s = re.sub(r"[^\w一-鿿]", "", text.lower())
@@ -699,6 +705,10 @@ class MemoryIndex:
         semantic = self._event_vectors is not None
         if semantic and qv is None:
             qv = self._query_vector(query)
+            if qv is None:          # 查询向量没算出来（限速/断网）：这一次只看字面
+                semantic = False
+                if not chars:
+                    return []
         by_chunk = defaultdict(list)
         bridges = {}
         for n, (a, b, lo, hi) in enumerate(self._events):
@@ -907,15 +917,30 @@ class MemoryIndex:
             return
         texts = [q for q in dict.fromkeys(queries) if q]
         if texts:
-            self._primed_query_vectors = dict(
-                zip(texts, self.provider.embed(texts, is_query=True)))
+            try:
+                vecs = self.provider.embed(texts, is_query=True)
+            except (OSError, ValueError) as e:
+                _warn_query_embed(e)
+                vecs = [None] * len(texts)   # 记成“这轮算不出”，同一轮不再反复请求
+            self._primed_query_vectors = dict(zip(texts, vecs))
 
     def clear_primed_query_vectors(self):
         self._primed_query_vectors = {}
 
     def _query_vector(self, query):
-        cached = (getattr(self, "_primed_query_vectors", None) or {}).get(query)
-        return cached if cached is not None else self.provider.embed([query], is_query=True)[0]
+        """查询向量；云端限速（429）、断网、超时时返回 None，调用方这一次退回只走字面。
+
+        块向量建库时一次算好、缓存住了，查询向量却是每次检索都要请求一次。免费档的云端
+        （如没绑卡的 Voyage：每分钟 3 次）连着检索几次就会 429；不兜底的话整次检索报错，
+        这一轮什么记忆都拿不到。宁可少一路语义分，不能整个不答。"""
+        primed = getattr(self, "_primed_query_vectors", None) or {}
+        if query in primed:
+            return primed[query]
+        try:
+            return self.provider.embed([query], is_query=True)[0]
+        except (OSError, ValueError) as e:
+            _warn_query_embed(e)
+            return None
 
     def _vector_scores(self, query, qv=None):
         if self.embed:
@@ -923,6 +948,8 @@ class MemoryIndex:
             # 按次算——云端档一次检索就是一个往返，不是全库一遍
             if qv is None:
                 qv = self._query_vector(query)
+            if qv is None:
+                return [0.0] * len(self._cvecs)
             return [_dot(cv, qv) for cv in self._cvecs]
         # 与 chunking_experiment.cosine 逐位相同：点积与平方和都是整数运算，
         # 范数建库时已算好；块侧某键的计数先看差异项，没有再看 BM25 词频
@@ -1269,8 +1296,10 @@ class MemoryIndex:
         """共用检索排序核心；``update_weights`` 只允许主动入口传 True。"""
         routes = {"bm25", "vector", "graph"} if routes is None else set(routes)
         bm_scores = self._bm25.scores(tokenize(query))
-        qv = self._query_vector(query) if self._event_vectors is not None else None
-        vec_scores = self._vector_scores(query, qv) if qv is not None else self._vector_scores(query)
+        qv = self._query_vector(query) if self.embed else None
+        if self.embed and qv is None:
+            routes.discard("vector")     # 查询向量没算出来：零分不能当名次排进 RRF，整路关掉
+        vec_scores = self._vector_scores(query, qv) if self.embed else self._vector_scores(query)
         # 可靠命中门槛（2026.07.31 验收反馈：低相关也硬凑 topN，会让一次误召回
         # 越用越重）：只有词面或语义层真有分的块、以及被它们经图谱带出的关联块，
         # 才有资格进结果——RRF 只看名次不看分数，不设门槛的话零分块照样被排进
@@ -3103,6 +3132,20 @@ def _selftest(embed=False):
             "块向量还有 Python float list"
         #   缓存文件里只有提供方标识和向量——key 这类凭证一个字都不许落盘
         assert set(json.loads(cpath.read_text(encoding="utf-8"))) == {"provider", "vectors"}
+        #   查询向量被限速（免费档云端 429）或断网：这一次退回只走字面，不许整次检索报错；
+        #   零分不许当名次排进 RRF（向量路整路关掉），字面零信号的查询照样空手而归
+        import urllib.error as _ue
+
+        def _limited(payload):
+            raise _ue.HTTPError("https://api.example.com/v1/embeddings", 429, "Too Many Requests", {}, None)
+        want_lex = [r["text"] if isinstance(r, dict) else r for r in i2.retrieve("咖啡机", topN=3, routes={"bm25"})]
+        pv2._transport = _limited
+        got = [r["text"] if isinstance(r, dict) else r for r in i2.retrieve("咖啡机", topN=3)]
+        assert got and got == want_lex, "查询向量算不出来时该退回只走字面，结果与只开 BM25 路相同"
+        assert i2.retrieve("量子对撞机的运行日志", topN=3) == []
+        i2.prime_query_vectors(["咖啡机"])
+        assert i2._query_vector("咖啡机") is None and i2.retrieve("咖啡机", topN=3)
+        i2.clear_primed_query_vectors()
 
     # 14c.【缺失率标注：**只标注、不硬拒**】这是本信号的核心纪律——它的误杀全部
     #      落在"抽象归纳式提问"那一档（陪伴场景最有价值的一类），拿它去拒绝返回

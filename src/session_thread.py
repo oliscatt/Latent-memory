@@ -132,7 +132,7 @@ class ThreadStore:
         if not self.path.exists():
             return []
         out = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
+        for line in self.path.read_text(encoding="utf-8").split("\n"):
             line = line.strip()
             if not line:
                 continue

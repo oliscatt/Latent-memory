@@ -34,6 +34,8 @@ import hashlib
 import json
 import math
 import os
+import time
+import urllib.error
 from pathlib import Path
 
 # ---------- 配置：全部走环境变量，key 只给变量名 ----------
@@ -419,17 +421,34 @@ def _parse_cache(text):
     return top.get("provider"), vectors
 
 
+# 块向量撞上云端限速（429）时等多久再试、试几次。免费档（如没绑卡的 Voyage）每分钟 3 次请求：
+# 写入一条记忆要算一次块向量，正好撞上同一分钟里的几次检索就会 429。写入不赶时间，等一会儿重试，
+# 免得文件已经落盘、索引却报错（落档会当成没写进去再写一遍）；重启补算新块同理，不至于起不来。
+RATE_LIMIT_WAIT = 21
+RATE_LIMIT_TRIES = 4
+
+
+def _embed_retrying(provider, texts):
+    for attempt in range(RATE_LIMIT_TRIES):
+        try:
+            return provider.embed(texts)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == RATE_LIMIT_TRIES - 1:
+                raise
+            time.sleep(RATE_LIMIT_WAIT)
+
+
 def embed_with_cache(provider, texts, cache=None):
     """块向量：缓存里有的直接取，没有的才算，算完写回。返回单位化的 float32 `array('f')` 列表。
 
     这就是"建库时算一次、之后只补新块"的全部实现——**云端档的成本模型全靠它**。"""
     if cache is None:
-        return [array("f", v) for v in provider.embed(texts)]
+        return [array("f", v) for v in _embed_retrying(provider, texts)]
     # 命中的直接用缓存里那份：建完库缓存只留现有块的条目，与 _cvecs 共用同一份数组，不留副本
     out = [cache.get(t) for t in texts]
     todo = [i for i, v in enumerate(out) if v is None]
     if todo:
-        fresh = provider.embed([texts[i] for i in todo])
+        fresh = _embed_retrying(provider, [texts[i] for i in todo])
         for i, v in zip(todo, fresh):
             cache.put(texts[i], v)
             # 取缓存里那份（舍到 6 位的 float32），重启后从缓存读回的是同一份，增量与全量才逐位一致
@@ -640,7 +659,35 @@ def _selftest():
         assert cache13.read_text(encoding="utf-8") == ref and not cache13.with_name("c.json.tmp").exists(), \
             "逐条写出的缓存文件与 json.dumps 不逐字节相同"
 
-    print("selftest ok（13 项：key 不外泄 / 缺 key 报错 / 分批不乱序 / 前缀按模型 / "
+    # 14.【块向量撞上 429 等一会儿重试，别的错误照常抛】
+    global RATE_LIMIT_WAIT
+    saved_wait, RATE_LIMIT_WAIT = RATE_LIMIT_WAIT, 0
+    try:
+        ok = _fake_transport()
+        state = {"n": 0}
+
+        def flaky(payload):
+            state["n"] += 1
+            if state["n"] <= 2:
+                raise urllib.error.HTTPError("https://api.example.com", 429, "Too Many Requests", {}, None)
+            return ok(payload)
+        p14 = HTTPCloudProvider("https://api.example.com/v1/embeddings", "m",
+                                transport=flaky, env={"MEMORY_EMBED_API_KEY": "k"})
+        assert len(embed_with_cache(p14, ["一块", "两块"])) == 2 and state["n"] == 3, "429 两次后第三次该成功"
+
+        def broken(payload):
+            raise urllib.error.HTTPError("https://api.example.com", 401, "Unauthorized", {}, None)
+        p14b = HTTPCloudProvider("https://api.example.com/v1/embeddings", "m",
+                                 transport=broken, env={"MEMORY_EMBED_API_KEY": "k"})
+        try:
+            embed_with_cache(p14b, ["一块"])
+            raise AssertionError("401 不该被吞")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+    finally:
+        RATE_LIMIT_WAIT = saved_wait
+
+    print("selftest ok（14 项：key 不外泄 / 缺 key 报错 / 分批不乱序 / 前缀按模型 / "
           "未标定即 None / 缓存只算一次 / 坏缓存不致命 / 缓存内存存 float32、磁盘逐字节不变 / 未知档报错 / "
           "请求体里的超长块截断、手上的块不动 / MEMORY_EMBED_HIT_FLOOR 读不成就当没设并说出来 / "
           "bge-m3 没有预设门槛 / 当场算的向量＝缓存读回的那份）")

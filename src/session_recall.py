@@ -96,7 +96,7 @@ def read_recall_log(path, now=None, days=RECALL_LOG_DAYS):
         return []
     cutoff = (time.time() if now is None else now) - days * 86400
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         try:
             row = json.loads(line)
         except ValueError:
