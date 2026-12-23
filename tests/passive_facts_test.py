@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import passive_recall as pr
 from passive_facts import FactIndex, FactCooldown, COOLDOWN_SECONDS
@@ -1092,6 +1093,52 @@ class SupersedeHintTests(unittest.TestCase):
         self.assertEqual(listed(False), names)
         self.assertEqual(listed(True), names + [self.mcp.PASSIVE_RECALL_TOOL])
         self.assertEqual((len(listed(False)), len(listed(True))), (8, 9))
+
+
+class FactFloorByModelTests(unittest.TestCase):
+    """下限按在用的向量模型选：量过的用自己的数，表外照旧 0.42，环境变量填了就一律用填的。"""
+
+    def floor(self, model):
+        import passive_facts as pf
+        return pf.fact_floor(type("P", (), {"model": model})())
+
+    def test_table_and_fallback(self):
+        import passive_facts as pf
+        with mock.patch.dict(os.environ), mock.patch.object(pf, "FACT_FLOOR", 0.42):
+            os.environ.pop("LATENT_PASSIVE_FACT_FLOOR", None)
+            for model in ("BAAI/bge-m3", "Pro/BAAI/bge-m3", "bge-m3"):
+                self.assertEqual(self.floor(model), 0.55, model)
+            for model in ("voyage-3.5", "example-org/uncalibrated-test-embed", "BAAI/bge-small-zh-v1.5", None):
+                self.assertEqual(self.floor(model), 0.42, model)
+            self.assertEqual(pf.fact_floor(None), 0.42, "没有向量提供方")
+
+    def test_env_wins(self):
+        import passive_facts as pf
+        with mock.patch.dict(os.environ, {"LATENT_PASSIVE_FACT_FLOOR": "0.48"}), mock.patch.object(pf, "FACT_FLOOR", 0.48):
+            self.assertEqual([self.floor("BAAI/bge-m3"), self.floor("voyage-3.5")], [0.48, 0.48])
+
+    def test_service_and_search_use_it(self):
+        """同一条事实余弦约 0.53：没标过的模型递，bge-m3 不递；主动检索补的小事也不低于这个下限。"""
+        import mcp_server
+        ask, fact = "问一句", "她在阳台种了一盆山茶。"
+        for model, delivered in (("example-org/uncalibrated-test-embed", True), ("BAAI/bge-m3", False)):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+                for key in ("LATENT_PASSIVE_FACT_FLOOR", "LATENT_SEARCH_FACT_FLOOR"):
+                    os.environ.pop(key, None)
+                path = Path(tmp) / "facts.jsonl"
+                path.write_text(json.dumps({"id": "f", "block": "b1", "fact": fact, "event_date": "2026-05-01",
+                                            "written": "2026-05-01", "tag": "life", "kind": "event"},
+                                           ensure_ascii=False) + "\n", encoding="utf-8")
+                provider = TableProvider({ask: (1, 0), fact: (0.53, 0.848)})
+                provider.model = model
+                index = FactIndex(path, provider=provider)
+                service = pr.PassiveRecallService(StubIndex("2026-07-01"), assemble_candidates=True, fact_index=index,
+                                                  fact_cooldown=FactCooldown(Path(tmp) / "cool.json"))
+                service._live_blocks = lambda: ({"b1"}, set())
+                self.assertEqual(_ask(service, ask, 1)["status"], "ready" if delivered else "empty")
+                srv = type("S", (), {"passive": service})()
+                lines = mcp_server.MemoryServer._search_fact_lines(srv, [ask], [])
+                self.assertEqual(fact in lines, delivered)
 
 
 class FactFloorCalibrationTests(unittest.TestCase):

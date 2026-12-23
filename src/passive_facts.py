@@ -4,7 +4,7 @@
 这样 recordId／ranges／签名／宿主切段与账本都沿用块路径的机制，宿主一行不改。
 
 - 每轮：原句一个查询向量，与全部非 meta 事实点积，排除写入日不早于今天的与来源块已撤回／被取代的，取前 2；
-  低于噪音下限 FACT_FLOOR 的、冷却中的再去掉，不由后面的名次顶上；
+  低于噪音下限（fact_floor()，按向量模型选）的、冷却中的再去掉，不由后面的名次顶上；
 - 同源成组：前 2 名所在块（同一条记忆）里另外几条也过下限、不在冷却的，一并递出，最多 FACT_SIBLINGS 条，
   整段不超过 FACT_GROUP_BYTES 字节；
 - 状态软标注：同一轮里两条 kind=state 同块、事件日不同，较早的那条标“较早的状态”，只标不删；
@@ -29,9 +29,25 @@ from memory_retrieval import _chunk_key
 FACT_TOP = 2
 # 噪音下限：只挡「跟哪件事都不沾边」的句子，不是准入门槛（相关与否仍交给回话的模型）。
 # 默认 0.42 是在 voyage-3.5 上定的（开发集 89 句：砍掉约两成无用递送、该接的 28 道一道不丢）；
-# 只对 voyage-3.5 成立；换了向量模型余弦分布会变，先用 tests/fact_floor_calibration.py 在自己的事实库上量，
-# 再用 LATENT_PASSIVE_FACT_FLOOR 调。别的模型没标过，不给默认值。
+# 只对 voyage-3.5 成立；换了向量模型余弦分布会变，量过的模型记在 FACT_FLOOR_BY_MODEL，服务按在用的模型自己选。
+# 表外的模型仍按 0.42 走，但没标过：先用 tests/fact_floor_calibration.py 在自己的事实库上量，再用
+# LATENT_PASSIVE_FACT_FLOOR 填；填了就一律用填的。
 FACT_FLOOR = float(os.environ.get("LATENT_PASSIVE_FACT_FLOOR") or 0.42)
+# bge-m3 的 0.55 是起步值，样本比 voyage-3.5 那次小得多：2026-12-23，约 3800 条事实的陪伴聊天库，硅基流动
+# BAAI/bge-m3，27 句自编句子，没走两步标注。该想起的 12 句保住 10 句（0.42 是 12 句），不相干的 15 句
+# 浮出 4 句（0.42 是 14 句）；浮出的 4 句里 3 句是“好呀”“哈哈哈哈”这类短句。
+FACT_FLOOR_BY_MODEL = {"voyage-3.5": 0.42, "bge-m3": 0.55}
+
+
+def fact_floor(provider):
+    """在用的向量模型该用哪个下限：环境变量填了用填的，其次按模型查表，表外按 FACT_FLOOR。
+    只认模型名最后一段、不分大小写：BAAI/bge-m3、Pro/BAAI/bge-m3、bge-m3 是同一个模型。"""
+    if os.environ.get("LATENT_PASSIVE_FACT_FLOOR"):
+        return FACT_FLOOR
+    name = str(getattr(provider, "model", None) or "").rsplit("/", 1)[-1].lower()
+    return FACT_FLOOR_BY_MODEL.get(name, FACT_FLOOR)
+
+
 # 同源成组：一条记忆拆出的几条是同一件事的几个面，前 2 名之外每轮最多再带这么多条同块的。
 FACT_SIBLINGS = 3
 # 带兄弟行时整段递送文本的字节上限（前 2 名不受它限制）。默认 1000：有的宿主单轮上限 1200 字节
