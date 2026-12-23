@@ -20,7 +20,7 @@ import threading
 import unicodedata
 
 from memory_retrieval import _chunk_key
-from passive_facts import FACT_FLOOR, FACT_GROUP_BYTES, FACT_SIBLINGS, FACT_TOP, STATE_SIM
+from passive_facts import FACT_FLOOR, FACT_GROUP_BYTES, FACT_SIBLINGS, FACT_TOP, STATE_SIM, fact_floor
 from passive_metadata import source_signature
 from session_recall import DEFAULT_MAX_ITEM_CHARS
 
@@ -1769,7 +1769,8 @@ class PassiveRecallService:
         if len(scored) > 1:
             rest = [score for _row, score in scored[1:FACT_LEAD_RANKS]]
             margin.append(f"fact_lead:{scored[0][1] - sum(rest) / len(rest):.3f}")
-        above = [(row, score) for row, score in scored if score >= FACT_FLOOR]
+        floor = fact_floor(self.fact_index.provider)
+        above = [(row, score) for row, score in scored if score >= floor]
         # 只看最像的前 2 名，不往下挖：冷却中的直接去掉、不由第 3、4 名顶上——
         # 同一话题连着聊时第一轮递过，后面就安静；否则越挖越不沾边，递的全是噪音。
         ranked = above[:FACT_TOP]

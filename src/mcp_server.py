@@ -189,7 +189,7 @@ _UNRESOLVED_OPS_SCHEMA = {
 }
 
 # latent_search 顺带补几句事实库里的小事（见 _search_fact_lines）。下限比自动浮现的 0.42 高：
-# 主动检索已经有正文了，只补确实沾边的；同样是在 voyage-3.5 上定的，换向量模型要重量。
+# 主动检索已经有正文了，只补确实沾边的；同样是在 voyage-3.5 上定的，换向量模型要重量。没填环境变量时不低于该模型的自动浮现下限。
 SEARCH_FACT_TOP = int(os.environ.get("LATENT_SEARCH_FACT_TOP") or 3)
 SEARCH_FACT_FLOOR = float(os.environ.get("LATENT_SEARCH_FACT_FLOOR") or 0.5)
 
@@ -1491,12 +1491,16 @@ class MemoryServer:
                 return True
             return live is not None and block not in live[0]
 
+        floor = SEARCH_FACT_FLOOR
+        if not os.environ.get("LATENT_SEARCH_FACT_FLOOR"):
+            from passive_facts import fact_floor
+            floor = max(floor, fact_floor(facts.provider))
         best = {}
         try:
             facts.reload_if_changed()
             for q in queries:
                 for row, score in facts.ranked(q, exclude=exclude, top=top) or []:
-                    if score >= SEARCH_FACT_FLOOR and score > best.get(row["id"], (None, -1))[1]:
+                    if score >= floor and score > best.get(row["id"], (None, -1))[1]:
                         best[row["id"]] = (row, score)
         except Exception as exc:     # 事实库只是补充，坏了不连累正文
             print(f"latent_search 查事实库失败：{type(exc).__name__}", file=sys.stderr)
