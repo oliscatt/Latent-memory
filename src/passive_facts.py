@@ -231,7 +231,10 @@ class FactIndex:
         rows, _by_id, vectors = self._snapshot
         if vectors is None or self.provider is None or not self.ready:
             return None
-        qv = _unit(self.provider.embed([query], is_query=True)[0])
+        try:
+            qv = _unit(self.provider.embed([query], is_query=True)[0])
+        except (OSError, ValueError):
+            return None          # 云端限速/断网：同“没有向量”，调用方回 fact_no_embedding
         scored = [(_dot(vec, qv), row["id"]) for vec, row in zip(vectors, rows)
                   if not exclude(row)]
         scored.sort(key=lambda item: (-item[0], item[1]))
