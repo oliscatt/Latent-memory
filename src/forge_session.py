@@ -50,7 +50,7 @@ PRIMER_RESULT_CHARS = 200
 def load_events(path):
     """只要 user/assistant 事件；attachment、权限、文件快照这类 meta 行不带进新会话。"""
     out = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in Path(path).read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         try:

@@ -136,7 +136,8 @@ class FactIndex:
         rows, by_id = [], {}
         for path in self._files():
             rel = path.relative_to(self.path).as_posix() if self.path.is_dir() else path.name
-            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+            # 一行一条 JSON 只按 \n 切：splitlines() 把 U+2028、U+0085 这类也算换行，正文里带一个就断在半截、服务起不来
+            for n, line in enumerate(path.read_text(encoding="utf-8").split("\n")):
                 if not line.strip():
                     continue
                 item = json.loads(line)
@@ -491,7 +492,7 @@ class FactBackfill:
                 raise ValueError(f"还有 {len(left)} 块没拆，先用 next／submit 拆完再 finish")
             rows = []
             if self.staged_path.is_file():
-                rows = [json.loads(line) for line in self.staged_path.read_text(encoding="utf-8").splitlines()
+                rows = [json.loads(line) for line in self.staged_path.read_text(encoding="utf-8").split("\n")
                         if line.strip()]
             processed = set(done)
             kept, dups = dedup_facts(rows) if rows else ([], [])

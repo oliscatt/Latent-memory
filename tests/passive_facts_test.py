@@ -1095,6 +1095,39 @@ class SupersedeHintTests(unittest.TestCase):
         self.assertEqual((len(listed(False)), len(listed(True))), (8, 9))
 
 
+class OddLineBreakTests(unittest.TestCase):
+    """正文里带 U+2028、U+0085 这类字符时，一行一条的 JSON 不能断在半截。"""
+    TEXT = "她把山茶搬进屋，\u2028又浇了一次水，\u0085还给它起了名字。"
+
+    def test_every_jsonl_reader(self):
+        import background_archive as ba
+        import forge_session
+        import notes_state
+        import session_thread
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.jsonl"
+
+            def write(row):
+                path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+                self.assertGreater(len(path.read_text(encoding="utf-8").splitlines()), 1, "夹具要真带特殊换行")
+
+            write({"id": "f", "block": "b", "fact": self.TEXT, "event_date": "2026-01-02", "written": "2026-01-02",
+                   "tag": "life", "kind": "event"})
+            self.assertEqual([r["text"] for r in FactIndex(path).rows], [self.TEXT])
+            write({"ts": "2026-01-02T10:00:00+08:00", "role": "user", "text": self.TEXT})
+            self.assertEqual(len(ba.read_jsonl(path)), 1)
+            write({"type": "user", "message": {"content": self.TEXT}})
+            self.assertEqual(len(forge_session.load_events(path)), 1)
+            threads = session_thread.ThreadStore(Path(tmp) / "t.jsonl")
+            threads.append(session_thread.close_thread(1, 1.0, 2.0, ["山茶"], self.TEXT))
+            self.assertEqual(len(threads.all()), 1)
+            notes = notes_state.NoteStore(Path(tmp) / "n.jsonl")
+            notes.add(self.TEXT, "2026-01-02T10:00:00+08:00")
+            self.assertEqual(notes._events()[1], [], "没有坏行")
+        self.assertEqual([f["fact"] for f in ba.parse_facts(json.dumps({"fact": self.TEXT}, ensure_ascii=False), "2026-01-02")],
+                         [self.TEXT])
+
+
 class FactFloorByModelTests(unittest.TestCase):
     """下限按在用的向量模型选：量过的用自己的数，表外照旧 0.42，环境变量填了就一律用填的。"""
 

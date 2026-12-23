@@ -73,7 +73,7 @@ def _call(tool, arguments, token, timeout):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8").strip()
     if raw.startswith(("event:", "data:")):      # 服务端按 Accept 可能回 SSE
-        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+        raw = "\n".join(line[5:].strip() for line in raw.split("\n") if line.startswith("data:"))
     return json.loads(raw).get("result") or {}
 
 

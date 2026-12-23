@@ -103,7 +103,7 @@ def read_claude_code(path):
     files = sorted(Path(path).glob("*.jsonl")) if Path(path).is_dir() else [Path(path)]
     out = []
     for file in files:
-        for line in file.read_text(encoding="utf-8").splitlines():
+        for line in file.read_text(encoding="utf-8").split("\n"):
             try:
                 row = json.loads(line)
             except ValueError:
@@ -128,7 +128,7 @@ def read_claude_code(path):
 def read_jsonl(path):
     """通用格式：每行 {"ts": ISO 或 epoch, "role": "user"|"assistant", "text": "…", "id": 可选}。"""
     out = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in Path(path).read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         row = json.loads(line)
@@ -364,7 +364,7 @@ def split_state(text, day, today):
 
 def parse_facts(text, day):
     out = []
-    for line in (clean_reply(text) or "").splitlines():
+    for line in (clean_reply(text) or "").split("\n"):
         try:
             item = json.loads(line.strip())
         except ValueError:
@@ -387,7 +387,7 @@ def call_latent(url, token, tool, arguments, timeout=60):
     with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=timeout) as resp:
         raw = resp.read().decode("utf-8").strip()
     if raw.startswith(("event:", "data:")):
-        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+        raw = "\n".join(line[5:].strip() for line in raw.split("\n") if line.startswith("data:"))
     msg = json.loads(raw)
     if msg.get("error"):
         raise RuntimeError(f"{tool} 协议错误：{msg['error'].get('message')}")

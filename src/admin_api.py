@@ -228,7 +228,7 @@ class AdminAPI:
         dead = self._dead_blocks()
         out = []
         for p in files:
-            for line in p.read_text(encoding="utf-8").splitlines():
+            for line in p.read_text(encoding="utf-8").split("\n"):
                 try:
                     r = json.loads(line)
                 except ValueError:
