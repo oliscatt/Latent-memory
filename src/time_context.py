@@ -154,6 +154,10 @@ class TimeContext:
         tc.explicit = False
         return tc
 
+    @property
+    def zone(self):
+        return self._zone
+
     # ---------- 三个换算：日期 / 零点 / 展示 ----------
 
     def _aware(self, epoch):

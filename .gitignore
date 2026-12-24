@@ -33,6 +33,9 @@ mcp-config.json
 persona-extraction/
 # 自动浮现事实模式：事实库是从记忆拆出的事实，与记忆同等敏感
 事实库/
+# 翻原话（--raw-dir）：一天一个的聊天原文与对应表，与记忆同等敏感
+/**/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl
+/**/links.jsonl
 # 部署私有配置与部署时由语料生成的词表：含私人用词
 src/passive_admission.json
 src/passive_hotwords.json
