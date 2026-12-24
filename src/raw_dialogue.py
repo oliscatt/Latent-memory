@@ -285,14 +285,14 @@ def _around(msgs, turns, hit):
 
 # ---------------------------------------------------------------- 补旧对话
 
-def _read_source(source, me=None):
+def _read_source(source, me, tc):
     kind, _, path = source.partition(":")
     if kind != "export":
         from background_archive import load_messages
         return [(m.key, m.epoch, m.role, m.text) for m in load_messages(source)], 0
     from memory_import import load_any
     out, skipped = [], 0
-    for e in load_any(path):
+    for e in load_any(path, tc.zone):      # 导出文件里没写时区的时间，按用户的时区读，不看这台机器
         # 没有说话人的是整理稿，没有时间的放不进时间线：都不是能翻的原话
         if not e.speaker or e.timestamp is None:
             skipped += 1
@@ -313,12 +313,13 @@ def main(argv):
     p.add_argument("--me", help="export 用：AI 这一方在记录里的名字；说话人本来就是 assistant 的不用填")
     p.add_argument("--timezone", default=None, help="要和服务端一致；不填用东八区")
     args = p.parse_args(argv[1:])
-    messages, skipped = _read_source(args.source, args.me)
+    tc = TimeContext(args.timezone) if args.timezone else TimeContext.default()
+    messages, skipped = _read_source(args.source, args.me, tc)
     roles = {role for _, _, role, _ in messages}
     if messages and roles != {"user", "assistant"}:
         print("只认出了一方在说话，没有写入。说话人是名字时，用 --me 写明哪个是 AI。", file=sys.stderr)
         return 1
-    store = RawStore(args.raw_dir, TimeContext(args.timezone) if args.timezone else None)
+    store = RawStore(args.raw_dir, tc)
     print(json.dumps({"read": len(messages), "added": store.add(messages),
                       "skippedNoSpeakerOrTime": skipped}, ensure_ascii=False))
     return 0
@@ -419,7 +420,9 @@ def _selftest():
         argv = ["x", "import", "--raw-dir", str(store.root), "--source", f"export:{log}"]
         assert main(argv) == 1 and not store.day("2026-10-08")
         assert main(argv + ["--me", "阿澈"]) == 0
-        assert {m["role"] for m in store.day("2026-10-08")} == {"user", "assistant"}
+        assert [(m["role"], tc.isoformat(m["ts"])) for m in store.day("2026-10-08")] \
+            == [("user", tc.isoformat(tc.midnight_epoch("2026-10-08") + 75780)),
+                ("assistant", tc.isoformat(tc.midnight_epoch("2026-10-08") + 75840))], "21:03 就是用户那边的 21:03，不看机器时区"
     print("selftest ok（raw_dialogue：重复写不多条 / 按对应关系和日期定位 / 隔久就停、前文优先 / "
           "前后翻不重不漏 / 跨零点 / 没有原文明说 / 半行坏数据 / 特殊换行符 / 超长截断 / 导出补录）")
     return 0

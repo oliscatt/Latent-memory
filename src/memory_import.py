@@ -236,8 +236,8 @@ _LINE_TS_RE = re.compile(
     r"^(20\d{2})[-./](\d{1,2})[-./](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(.*)$")
 
 
-def parse_line_chat(text):
-    """通用逐行聊天文本 → [MemoryEntry]。两种形态：
+def parse_line_chat(text, zone=None):
+    """通用逐行聊天文本 → [MemoryEntry]。时间戳行没写时区，按 zone 读，不给就按本机时区。两种形态：
       A) 时间戳行"2026-07-15 21:03[:22] 说话人"，后续行是内容，直到下一个时间戳行
       B) "说话人：内容"单行（draft_extraction.parse_transcript 同款），无时间戳
     微信第三方导出工具格式不一，这里按最常见形态写——接真实样本前先 --stats 核对。"""
@@ -259,7 +259,7 @@ def parse_line_chat(text):
             flush()
             y, mo, d, hh, mm, ss, speaker = m.groups()
             try:
-                ts = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0)).timestamp()
+                ts = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0), tzinfo=zone).timestamp()
             except ValueError:
                 ts = None  # "2026-13-40 25:99"这类假日期行：当成时间未知，内容照收
             cur = [speaker.strip(), ts, []]
@@ -343,8 +343,8 @@ def entries_to_turns(entries):
 
 # ---------- 入口：选个文件，点导入 ----------
 
-def load_any(path):
-    """按扩展名+结构嗅探分发到对应翻译器 → [MemoryEntry]。
+def load_any(path, zone=None):
+    """按扩展名+结构嗅探分发到对应翻译器 → [MemoryEntry]。zone 只给没写时区的逐行聊天文本用。
     认不出的结构明确报错，不静默猜成某种格式。"""
     p = Path(path)
     raw = p.read_text(encoding="utf-8")
@@ -369,7 +369,7 @@ def load_any(path):
                          "（缺少 mapping / chat_messages / conversations_memory / docs / chat_history_数字）")
     if p.suffix.lower() in (".md", ".markdown"):
         return parse_markdown_timeline(raw, p.name, p.stat().st_mtime)
-    return parse_line_chat(raw)
+    return parse_line_chat(raw, zone)
 
 
 def corpus_dir_files(directory):
