@@ -105,6 +105,7 @@ from time_context import (TimeContext, detect_local_timezone, parse_record_time_
 from passive_recall import (ASSEMBLY_POLICY_VERSION, POLICY_VERSION,
                             PassiveRecallRequestError, PassiveRecallService,
                             TOOL_NAME as PASSIVE_RECALL_TOOL, WIRE_VERSION, JIEBA_AVAILABLE)
+from raw_dialogue import RawDialogueError, RawStore
 from passive_metadata import (FILENAME as PASSIVE_METADATA_FILENAME,
                               PassiveMetadataStore, source_signature, validate_passive)
 
@@ -593,6 +594,40 @@ FACT_BACKFILL_TOOL_SCHEMA = {
         "required": ["action"],
     },
 }
+
+
+# 翻原话：只在配了 --raw-dir（聊天原文目录）时出现
+REPLAY_TOOL = "latent_replay"
+REPLAY_TOOL_SCHEMA = {
+    "name": REPLAY_TOOL,
+    "title": "翻原话",
+    "description": (
+        "翻回当时的聊天原文，逐字、按来回顺序。latent_search 给的是整理过的大意，不是当时的话；"
+        "问到当时是怎么说的、那会儿的语气和心情、你们怎么一来一回，就带上那条记忆的 recordId 来这里读，"
+        "大意里已经写了结果也要翻，读到原话再答。"
+        "先给最贴近的一小段；看完想知道怎么聊到这儿的，用 before 往前翻，想知道后来怎样，用 after 往后翻，"
+        "通常翻一两次就够。给的不是要找的那段，就换个当时可能说过的词放进 query 再试一次。"
+        "只查一件事实用 latent_search 就行。"),
+    "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                    "idempotentHint": True, "openWorldHint": False},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "recordId": {"type": "string",
+                         "description": "第一次翻必填：latent_search 片段标签里的 recordId（16 位）"},
+            "query": {"type": "string",
+                      "description": "第一次翻必填：想回到哪一刻，写当时可能说过的具体词"},
+            "before": {"type": "string",
+                       "description": "接着往前翻：照抄上一段末尾 before= 后面那串，其余参数不用带"},
+            "after": {"type": "string",
+                      "description": "接着往后翻：照抄上一段末尾 after= 后面那串，其余参数不用带"},
+        },
+    },
+}
+REPLAY_INSTRUCTIONS = (
+    "\n这台服务器还存着当时的聊天原文。整理过的记忆只写了大意；聊到那一刻怎么说的、"
+    "什么语气、怎么一来一回，先用 latent_search 找到那条，再带它的 recordId 调 latent_replay 读过原话再答，"
+    "别拿大意当原话。只问一件事实，latent_search 就够。")
 
 
 def _utf8_text_stream(binary, write=False):
@@ -1124,6 +1159,7 @@ class MemoryServer:
         self.notes_store = NoteStore(
             Path(corpus_dir) / NOTES_FILENAME if corpus_dir is not None else None)
         self.notes_enabled = False
+        self.raw_store = None                    # 聊天原文：配了 --raw-dir 才由 enable_replay() 接上
         self.require_unresolved_review = bool(require_unresolved_review)
         self.search_topN = search_topN
         # 时区：没传就退固定东八区默认值（不会跟着宿主迁移），但 --doctor 会报 WARN。
@@ -1516,9 +1552,8 @@ class MemoryServer:
             lines.append(f"- [{day}] {row['text']}（recordId={meta['block']}）")
         return "\n".join(lines)
 
-    def _read_record(self, record_id):
-        """按 recordId 读一条记录的全文：检索片段只给前一截，读全文走这里。
-        同一 recordId 切成几块的按原顺序接起来；撤回的不给，被取代的照给但标出来。"""
+    def _record_rows(self, record_id):
+        """recordId → 库里的块下标，按原顺序；撤回的不给。"""
         if not (isinstance(record_id, str) and re.fullmatch(r"[0-9a-f]{16}", record_id)):
             raise ToolError("recordId 必须是 16 位小写十六进制，从片段标签里抄")
         hidden = self.index.hidden_indices()
@@ -1529,6 +1564,12 @@ class MemoryServer:
                        or _chunk_key(self.index.chunks[i]) == record_id)]
         if not picked:
             raise ToolError(f"没有可读的记录：recordId={record_id} 不在库里，或已经撤回。")
+        return picked
+
+    def _read_record(self, record_id):
+        """按 recordId 读一条记录的全文：检索片段只给前一截，读全文走这里。
+        同一 recordId 切成几块的按原顺序接起来；撤回的不给，被取代的照给但标出来。"""
+        picked = self._record_rows(record_id)
         rows = [{"id": i, "text": self.index.chunks[i], "meta": self.index.meta[i], "score": 0.0,
                  "weight": self.index.weights[i]} for i in picked]
         text = format_recall_block(rows, max_item_chars=None, time_context=self.time_context)
@@ -2607,6 +2648,57 @@ class MemoryServer:
         return (f"已记下：{note['id']} → {'改好了' if note['state'] == 'done' else '回了话'}。"
                 "对方在页面上会看到。")
 
+    def enable_replay(self, raw_dir):
+        """配了原话目录才调：工具表多一个 latent_replay，服务说明多一句什么时候用它。"""
+        root = Path(raw_dir).expanduser().resolve()
+        for base in filter(None, (self.corpus_dir, *self.source_dirs)):
+            base = Path(base).resolve()
+            if root == base or base in root.parents:
+                raise ValueError(f"--raw-dir 不能放在语料目录里（{base}）：语料常被自动提交和同步，"
+                                 "聊天原文会跟着出去。换一个语料目录之外的位置。")
+        self.raw_store = RawStore(root, self.time_context)
+        self.tools.append(REPLAY_TOOL_SCHEMA)
+        self.instructions += REPLAY_INSTRUCTIONS
+
+    def _same_write(self, at):
+        """和这一块同一次写回的块：同一文件里，夹在两行“写于……”之间的那几块。"""
+        source = self.index.meta[at].get("source")
+        group, found = [], False
+        for i in sorted((i for i, m in enumerate(self.index.meta) if m.get("source") == source),
+                        key=lambda i: self.index.meta[i].get("chunk_index", 0)):
+            if "\n<!-- 写于 " in self.index.chunks[i]:
+                if found:
+                    break
+                group = []
+            group.append(i)
+            found = found or i == at
+        return group
+
+    def _tool_replay(self, args, now=None):
+        cursors = [k for k in ("before", "after") if args.get(k)]
+        try:
+            if cursors:
+                if len(cursors) == 2 or args.get("recordId"):
+                    raise ToolError("一次只做一件事：第一次翻给 recordId 和 query；接着翻只给 before 或 after 其中一个。")
+                return self.raw_store.page(args[cursors[0]], forward=cursors[0] == "after")
+            query = args.get("query")
+            if not isinstance(query, str) or not query.strip():
+                raise ToolError("第一次翻要给 recordId 和 query：先用 latent_search 找到那条记忆，"
+                                "recordId 从片段标签里抄，query 写当时可能说过的词。")
+            picked = self._record_rows(args.get("recordId"))
+            metas = [self.index.meta[i] for i in picked]
+            ids = [args["recordId"]] + [x for m in metas
+                                        for x in (m.get("record_id"), *(m.get("record_id_aliases") or ())) if x]
+            day = next((m["local_date"] for m in metas
+                        if m.get("local_date") and m.get("timestamp_source") != "mtime"), None)
+            # 一次写回按小标题切成几条，落档只登记了其中一条的编号：同一次写的都认，自己的排前面
+            ids += [self.index.meta[i]["record_id"] for p in picked for i in self._same_write(p)
+                    if self.index.meta[i].get("record_id")]
+            return self.raw_store.locate(list(dict.fromkeys(ids)), query,
+                                         "\n".join(self.index.chunks[i] for i in picked), day)
+        except RawDialogueError as exc:
+            raise ToolError(str(exc)) from None
+
     def _handlers(self):
         return {
             "latent_search": self._tool_memory_search,
@@ -2618,6 +2710,7 @@ class MemoryServer:
             "latent_unresolved": self._tool_unresolved,
             "latent_thread_close": self._tool_thread_close,
             **({NOTE_REPLY_TOOL: self._tool_note_reply} if self.notes_enabled else {}),
+            **({REPLAY_TOOL: self._tool_replay} if self.raw_store is not None else {}),
             **({FACT_BACKFILL_TOOL: self._tool_fact_backfill} if self.fact_backfill_enabled else {}),
             **({PASSIVE_RECALL_TOOL: self._tool_passive_recall} if self.passive else {}),
         }
@@ -4081,7 +4174,7 @@ def startup_failure_report(stage, exc, *, embed=False, http_bind=None, log_path=
     """把一次启动失败翻成「一句人话 ＋ 一条可照抄的出口」。
 
     `stage` 有三个值，对应任务卡那张表里仍然作数的失败路径，外加 `args` 解析阶段：
-      - `"config"` → `args` 解析之后、建索引之前的配置失败（当前只有 `--timezone`
+      - `"config"` → `args` 解析之后、建索引之前的配置失败（`--raw-dir` 位置不对，或 `--timezone`
                      认不出 IANA 名，多见于没装 tzdata 的 Windows。2026.08.22
                      「stdio 档启动失败无出口」把它接进这条出口）
       - `"load"`  → 建索引/加载语料这一段（第 1 条在这里）
@@ -8752,7 +8845,64 @@ def _selftest():
             f"没配 admin 钥匙时工具表与开场都不该变：{sorted(names_off)} / {opening_off[:200]}"
         assert not log28.exists(), "没开页面钥匙时不该写换窗召回记录（没人读它）"
 
-    print("selftest ok（28项断言：握手 / 工具表 / 调用往返 / 薄适配层 / 错误分层（含 "
+    # 29.【翻原话·真进程】配了 --raw-dir 才有 latent_replay：模型写的记忆按日期、后台落档的按对应关系，
+    #     都翻得回原话；撤回的翻不到；目录放在语料里拒绝启动；不配时工具表与服务说明一个字不变。
+    #     变异：把 _record_rows 里跳过 retracted 那半删掉 → “撤回的翻不到”红
+    with tempfile.TemporaryDirectory() as td29:
+        root29 = _P(td29).resolve()
+        c29 = root29 / "corpus"
+        (c29 / "timeline").mkdir(parents=True)
+        (c29 / "timeline" / "window_01_2026-08-01.md").write_text(
+            "# 第1个窗口 · 2026-08-01\n\n## 2026-08-01 记\n陶艺课的杯子裂了，决定用金漆补。\n当下状态：等金漆到货。\n",
+            encoding="utf-8")
+        raw29 = RawStore(root29 / "raw")
+        t29 = raw29.tc.midnight_epoch("2026-08-01") + 36000
+        raw29.add([("1", t29, "user", "陶艺课的杯子裂了，我有点难过"), ("2", t29 + 60, "assistant", "拿金漆补上它")])
+
+        def run29(*argv, env_extra=None):
+            env = {k: v for k, v in os.environ.items() if k != "LATENT_RAW_DIR"}
+            env.update(PYTHONIOENCODING="utf-8", **(env_extra or {}))
+            msgs = [{"id": 1, "method": "initialize", "params": {}}, {"id": 2, "method": "tools/list"}]
+            p29 = subprocess.run([sys.executable, str(here / "mcp_server.py"), "--corpus", str(c29), *argv],
+                                 input="".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in msgs).encode("utf-8"),
+                                 capture_output=True, env=env, timeout=120)
+            got = {d["id"]: d["result"] for d in map(json.loads, p29.stdout.decode("utf-8").splitlines())}
+            return got[1]["instructions"], [t["name"] for t in got[2]["tools"]]
+
+        off29, names_off29 = run29()
+        for on29, names_on29 in (run29("--raw-dir", str(raw29.root)),
+                                 run29(env_extra={"LATENT_RAW_DIR": str(raw29.root)})):
+            assert names_on29 == names_off29 + [REPLAY_TOOL] and on29 == off29 + REPLAY_INSTRUCTIONS, names_on29
+        assert REPLAY_TOOL not in names_off29 and names_off29 == [t["name"] for t in TOOLS]
+        bad29, bad_names29 = run29("--raw-dir", str(c29 / "raw"))
+        assert "不能放在语料目录里" in bad29 and bad_names29 == ["memory_startup_error"], bad29[:300]
+
+        srv29 = MemoryServer(index=load_corpus(c29), corpus_dir=c29, retractions_path=c29 / ".retractions.json")
+        srv29.enable_replay(raw29.root)
+
+        def call29(**arguments):
+            r = srv29.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                              "params": {"name": REPLAY_TOOL, "arguments": arguments}})["result"]
+            return r["isError"], r["content"][0]["text"]
+
+        rid29 = re.search(r"recordId=([0-9a-f]{16})", srv29._tool_memory_search({"query": "金漆补杯子"})).group(1)
+        err29, text29 = call29(recordId=rid29, query="杯子裂了")
+        assert not err29 and "对方：陶艺课的杯子裂了，我有点难过" in text29 and "我：拿金漆补上它" in text29, text29
+        # 一次写回切成两条、只登记了其中一条：另一条也要翻得到过了零点的那句。变异：_same_write 返回空 → 红
+        srv29._tool_memory_append({"text": "## 夜宵\n点了一份烤茄子。\n\n## 台风\n窗户用胶带贴了米字。",
+                                   "current_state": "台风没来"}, now=t29 + 43200)
+        ids29 = {m["heading"]: m["record_id"] for m in srv29.index.meta if m.get("heading") in ("夜宵", "台风")}
+        late29 = raw29.tc.midnight_epoch("2026-08-02") + 600
+        raw29.add([("3", t29 + 43200, "user", "胶带贴米字真的有用吗"), ("4", late29, "user", "烤茄子好咸"),
+                   ("5", late29 + 60, "assistant", "多喝水")])
+        raw29.link(ids29["台风"], t29 + 43200, late29 + 60)
+        assert "烤茄子好咸" in call29(recordId=ids29["夜宵"], query="烤茄子")[1], "没登记的那一条也要对得回原话"
+        assert call29(query="杯子")[0] and call29(recordId=rid29)[0] and call29(before="a", after="b")[0]
+        assert call29(before="2026-08-01/1") == (True, "前面没有更早的原话了。")
+        srv29._tool_memory_correct({"quote": "陶艺课的杯子裂了，决定用金漆补。", "reason": "记错了"})
+        assert call29(recordId=rid29, query="杯子裂了")[0], "撤回的记忆翻不到原话"
+
+    print("selftest ok（29项断言：握手 / 工具表 / 调用往返 / 薄适配层 / 错误分层（含 "
           "session_start 读取异常只重试一次、未预料异常不空断、写工具不重放）/ "
           "完整链路 / stdio / UTF-8 / 写回当场可查 / 写回预检（零写入、补索引预检、"
           "参数错误写错／写对对照）/ 事实变迁链（A→B→C 双向链接、默认只返回 current、"
@@ -8794,7 +8944,7 @@ def _selftest():
           "长流被关掉＝指出口、开满＝说开满），且三句都不许糊到别的被拒行上）/ "
           "--log-file 让 stderr 留得下痕·真进程（诊断人话落盘、父目录自建、"
           "每次启动一条带 pid 的横幅，同一文件跑两次＝两条横幅且追加不截断——"
-          "「子进程重启过」由此可直接读出，不必再靠 token 账单倒推） / 隐藏入口按凭证隔离·真 HTTP（开自动浮现时宿主凭证 10 项、普通凭证恰 9 项且其余九项逐字不变；普通凭证盲调隐藏入口回「未知工具」而非参数校验错——凭证判断早于校验，错误文案不泄漏入口的存在与形状；宿主那条路的返回结构与三个 version 字段照旧；没配 --hook-token 时 fail-closed：所有凭证都看不见、盲调也是未知工具，宿主 hook 自己也用不了，漏配当场坏而不是静默全开） / 页面读数据的口子·真端口（默认关、三把钥匙互不通用、只收 GET、外来 Origin 403、no-store、参数超限 400、静态页不出目录；便条：不开口子没有回便条的工具、模型那把钥匙贴不进、空的 400、POST 只有便条一条路、开场最先列、不改必须说为什么、回了页面看得到、回过不再进开场） / stdio 下配 --admin-token 也开便条·真进程（只配环境变量、没有 --http：工具表有 latent_note_reply、开场最先给还没回的便条原文、换窗召回记录落盘；不配时三样都没有）")
+          "「子进程重启过」由此可直接读出，不必再靠 token 账单倒推） / 隐藏入口按凭证隔离·真 HTTP（开自动浮现时宿主凭证 10 项、普通凭证恰 9 项且其余九项逐字不变；普通凭证盲调隐藏入口回「未知工具」而非参数校验错——凭证判断早于校验，错误文案不泄漏入口的存在与形状；宿主那条路的返回结构与三个 version 字段照旧；没配 --hook-token 时 fail-closed：所有凭证都看不见、盲调也是未知工具，宿主 hook 自己也用不了，漏配当场坏而不是静默全开） / 页面读数据的口子·真端口（默认关、三把钥匙互不通用、只收 GET、外来 Origin 403、no-store、参数超限 400、静态页不出目录；便条：不开口子没有回便条的工具、模型那把钥匙贴不进、空的 400、POST 只有便条一条路、开场最先列、不改必须说为什么、回了页面看得到、回过不再进开场） / stdio 下配 --admin-token 也开便条·真进程（只配环境变量、没有 --http：工具表有 latent_note_reply、开场最先给还没回的便条原文、换窗召回记录落盘；不配时三样都没有） / 翻原话·真进程（配 --raw-dir 才有 latent_replay，不配时工具表与服务说明逐字不变；目录放在语料里拒绝启动；同一次写回切出的几条都翻得回；撤回的翻不到）")
 
 
 if __name__ == "__main__":
@@ -8868,6 +9018,9 @@ if __name__ == "__main__":
                          "--hook-token 相同；模型看不见它，它也调不动 /mcp。配了它同时打开便条："
                          "工具表多 latent_note_reply、开场最先给还没回的便条——走 stdio 时没有"
                          "页面口子，但照样开便条，让另一个进程起的山屋页面上写的便条有人回")
+    ap.add_argument("--raw-dir", dest="raw_dir", metavar="目录",
+                    help="聊天原文目录（也认环境变量 LATENT_RAW_DIR），由后台落档写入，不能放在语料目录里。"
+                         "配了工具表多一个 latent_replay，能从一条记忆翻回当时的原话；不配就没有")
     ap.add_argument("--ui", metavar="目录",
                     help="配 --http：把这个目录挂在 /hut/（记忆可视化的静态页；页面里没有记忆）")
     ap.add_argument("--persona", metavar="人格文件",
@@ -8975,6 +9128,12 @@ if __name__ == "__main__":
             _startup_failed("load", e)
         finally:
             _load_done()
+        raw_dir = args.raw_dir or os.environ.get("LATENT_RAW_DIR")
+        if raw_dir:
+            try:
+                srv.enable_replay(raw_dir)
+            except ValueError as e:
+                _startup_failed("config", e)
         # 便条不只属于起了页面的那个进程：山屋常由另一个 HTTP 进程挂着，TA 这边走 stdio 也要
         # 看得到、回得了。配了页面钥匙（参数或环境变量）就开，不看传输形态。
         admin_token = (args.admin_token

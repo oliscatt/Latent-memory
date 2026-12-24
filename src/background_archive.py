@@ -27,6 +27,7 @@
   LATENT_ARCHIVE_USER     对方的名字；默认「对方」
   LATENT_ARCHIVE_MODEL_CMD  一次性模型命令，prompt 从 stdin 进、正文从 stdout 出
   LATENT_ARCHIVE_STATE_DIR  游标账本放在哪，默认 ~/.cache/latent-archive
+  LATENT_RAW_DIR          可选：聊天原文另存一份的目录，和服务端 --raw-dir 填同一个，供 latent_replay 翻原话
 
 同一时间只跑一个（锁文件）；聊天进程和落档进程互不等待。
 """
@@ -46,6 +47,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from raw_dialogue import RawStore  # noqa: E402
 from time_context import TimeContext  # noqa: E402
 
 DEFAULT_MODEL_CMD = 'claude -p --tools "" --effort low'
@@ -408,11 +410,25 @@ def _probe(body):
 
 
 def already_written(cfg, inflight):
+    """已经在库里就返回它的 recordId（标签认不出时返回空串），不在返回 None。"""
     probe = _probe(inflight["text"])
     if not probe:
-        return False
+        return None
     found = call_latent(cfg.url, cfg.token, "latent_search", {"query": probe, "topN": 5})
-    return probe in found
+    if probe not in found:
+        return None
+    ids = re.findall(r"recordId=([0-9a-f]{16})", found[:found.index(probe)])
+    return ids[-1] if ids else ""
+
+
+def _raw(cfg, action):
+    """原话库是附加的一份：写不进要报出来，但不拖垮落档本身。"""
+    if not getattr(cfg, "raw_dir", None):
+        return
+    try:
+        action(RawStore(cfg.raw_dir, cfg.tc))
+    except OSError as e:
+        print(f"[background_archive] 原话没存上（落档照常，下次检查会补）：{e}", file=sys.stderr)
 
 
 def append(cfg, inflight):
@@ -440,7 +456,9 @@ def _fail(ledger, cfg, message):
     return {"status": "failed", "error": message, "streak": ledger.data["streak"]}
 
 
-def _done(ledger, batch_msgs, day, record_id):
+def _done(cfg, ledger, batch_msgs, day, record_id):
+    if record_id:
+        _raw(cfg, lambda store: store.link(record_id, batch_msgs[0].epoch, batch_msgs[-1].epoch))
     ledger.advance(batch_msgs)
     ledger.data["streak"] = 0
     ledger.data["last_ok"] = time.time()
@@ -458,6 +476,8 @@ def run_once(cfg, now=None, flush=False):
         if not lock.held:
             return {"status": "locked"}
         msgs = load_messages(cfg.source)
+        # 整理成什么样、值不值得记，都不影响原话留着；第一次跑会把来源里已有的旧对话一起补上
+        _raw(cfg, lambda store: store.add((m.key, m.epoch, m.role, m.text) for m in msgs))
         inflight = ledger.data["inflight"]
         if inflight:
             # 上次写到一半进程没了：拿存下的同一份正文对账，绝不重新生成
@@ -466,9 +486,11 @@ def run_once(cfg, now=None, flush=False):
                 return _fail(ledger, cfg, "上次未完成的批次在来源里找不到了（记录被删或换了位置），"
                                           "账本里 inflight 留着原稿，人工核对后删掉 inflight 再跑")
             try:
-                if already_written(cfg, inflight):
-                    return dict(_done(ledger, batch_msgs, inflight["day"], ""), recovered="already_written")
-                return dict(_done(ledger, batch_msgs, inflight["day"], append(cfg, inflight)), recovered="reappended")
+                record_id = already_written(cfg, inflight)
+                if record_id is not None:
+                    return dict(_done(cfg, ledger, batch_msgs, inflight["day"], record_id),
+                                recovered="already_written")
+                return dict(_done(cfg, ledger, batch_msgs, inflight["day"], append(cfg, inflight)), recovered="reappended")
             except Exception as e:
                 return _fail(ledger, cfg, f"对账上次未完成的批次失败：{e}")
         batch = plan_batch(ledger.after_cursor(msgs), tc, now, cfg, flush)
@@ -514,7 +536,7 @@ def run_once(cfg, now=None, flush=False):
             record_id = append(cfg, ledger.data["inflight"])
         except Exception as e:
             return _fail(ledger, cfg, f"写入 Latent 失败：{e}")
-        return _done(ledger, batch.msgs, batch.day, record_id)
+        return _done(cfg, ledger, batch.msgs, batch.day, record_id)
 
 
 def flush(cfg, now=None, max_batches=50):
@@ -542,6 +564,8 @@ def build_config(argv):
     p.add_argument("--user", default=env("LATENT_ARCHIVE_USER", "对方"))
     p.add_argument("--model-cmd", default=env("LATENT_ARCHIVE_MODEL_CMD", DEFAULT_MODEL_CMD))
     p.add_argument("--state-dir", default=env("LATENT_ARCHIVE_STATE_DIR", "~/.cache/latent-archive"))
+    p.add_argument("--raw-dir", default=env("LATENT_RAW_DIR"),
+                   help="聊天原文另存一份的目录，和服务端 --raw-dir 填同一个；不填不存")
     p.add_argument("--timezone", default=None, help="IANA 名或 UTC+08:00；不填用东八区")
     p.add_argument("--min-messages", type=int, default=60)
     p.add_argument("--stale-minutes", type=int, default=90)
@@ -712,7 +736,12 @@ def _selftest():
             url=f"http://127.0.0.1:{srv.server_address[1]}/mcp", token="plain", source=f"jsonl:{chat}",
             me="我", user="林夏", model_cmd=[sys.executable, str(fake)], state_dir=str(root / "state"),
             tc=tc, min_messages=4, stale_minutes=90, max_chars=30000, review=True, facts=True, timeout=30,
-            notify_cmd=f"{shlex.quote(sys.executable)} {shlex.quote(str(notifier))}", notify_after=3)
+            notify_cmd=f"{shlex.quote(sys.executable)} {shlex.quote(str(notifier))}", notify_after=3,
+            raw_dir=str(root / "raw"))
+        raw = RawStore(run_cfg.raw_dir, tc)
+
+        def raw_texts():
+            return [m["text"] for d in raw.days() for m in raw.day(d)]
 
         def calls():
             return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
@@ -728,6 +757,7 @@ def _selftest():
         assert len(calls()) == 6, "每次检查只重试一次"
         assert "牛肉面" not in files() and Ledger(run_cfg.state_dir, run_cfg.source).data["cursor_epoch"] == 0
         assert notes.read_text(encoding="utf-8").count("连续失败 3 次") == 1, "连续失败到 3 次要提醒一次"
+        assert raw_texts() == [x["text"] for x in lines], "整理失败，原话也要先留住，而且重跑不重复"
         # 4b. PASS：游标不动、记下判过的位置，同一段不再反复问模型
         os.environ["FAKE_MODE"] = "pass"
         assert run_once(run_cfg, now)["status"] == "pass"
@@ -742,6 +772,8 @@ def _selftest():
         assert r["status"] == "written" and re.fullmatch(r"[0-9a-f]{16}", r["recordId"]), r
         assert [c.split("]")[0] for c in calls()] == ["[后台落档 · 初稿", "[后台落档 · 初稿", "[后台落档 · 自审",
                                                       "[后台落档 · 事实拆条"], calls()
+        assert raw.span(r["recordId"]) == (lines[0]["ts"], lines[-1]["ts"]), "记忆要对得回那段原话"
+        assert "很浓，周六去吃吧" in raw.locate([r["recordId"]], "面馆汤头", day=None)
         text = files()
         assert "周六一起去吃牛肉面" in text and "当下状态：周六吃面的约定成立" in text, text
         ledger = Ledger(run_cfg.state_dir, run_cfg.source)
@@ -765,6 +797,7 @@ def _selftest():
         ledger.save()
         r = run_once(run_cfg, now + 3600)
         assert r.get("recovered") == "already_written", r
+        assert raw.span(r["recordId"]) == (lines[-4]["ts"], lines[-1]["ts"]), "对账补认的也要记下对应关系"
         assert files().count("换一个大一点的花盆") == 1, "已经写进去的不能再写一遍"
         assert Ledger(run_cfg.state_dir, run_cfg.source).data["cursor_epoch"] == lines[-1]["ts"]
         # 4f. 对账没找到：用存下的同一份正文补写（不重新生成）
@@ -774,6 +807,10 @@ def _selftest():
         ledger.save()
         r = run_once(run_cfg, now + 3600)
         assert r.get("recovered") == "reappended" and "链条上了油" in files() and len(calls()) == n, r
+        # 4f2. 原话目录写不进：报出来，落档照常
+        blocked = root / "not-a-dir"
+        blocked.write_text("")
+        assert run_once(SimpleNamespace(**dict(vars(run_cfg), raw_dir=str(blocked))), now + 3600)["status"] == "idle"
         # 4g. 锁：已经有一个在跑，第二个直接退
         lock_path = Ledger(run_cfg.state_dir, run_cfg.source).path.with_suffix(".lock")
         lock_path.write_text("1")
@@ -802,7 +839,7 @@ def _selftest():
             os.environ.pop(key, None)
     print("selftest ok（background_archive：Claude Code 记录只取说出来的话、剔掉注入与事件 / 切批门槛与跨天收尾 / "
           "形状闸与一次纠正重试 / 拒绝不落盘、连续失败提醒 / PASS 不反复调模型 / 真服务端写入与事实 / "
-          "中途死掉按原稿对账不重复 / 锁 / 服务端断连游标不动 / flush 不看门槛）")
+          "中途死掉按原稿对账不重复 / 锁 / 服务端断连游标不动 / flush 不看门槛 / 原话另存与对应）")
     return 0
 
 
