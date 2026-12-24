@@ -227,13 +227,13 @@ class FactIndex:
             return 0.0
         return _dot(vectors[ia["id"]], vectors[ib["id"]])
 
-    def ranked(self, query, *, exclude=lambda row: False, top=FACT_TOP):
-        """按与原句的相似度取前 top 条（top=None 给全部）；没有向量返回 None（调用方回 fact_no_embedding）。"""
+    def ranked(self, query, *, exclude=lambda row: False, top=FACT_TOP, qv=None):
+        """按与原句的相似度取前 top 条（top=None 给全部，qv 是已经算好的查询向量）；没有向量返回 None（调用方回 fact_no_embedding）。"""
         rows, _by_id, vectors = self._snapshot
         if vectors is None or self.provider is None or not self.ready:
             return None
         try:
-            qv = _unit(self.provider.embed([query], is_query=True)[0])
+            qv = _unit(self.provider.embed([query], is_query=True)[0] if qv is None else qv)
         except (OSError, ValueError):
             return None          # 云端限速/断网：同“没有向量”，调用方回 fact_no_embedding
         scored = [(_dot(vec, qv), row["id"]) for vec, row in zip(vectors, rows)

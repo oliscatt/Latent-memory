@@ -1000,6 +1000,15 @@ class SupersedeHintTests(unittest.TestCase):
         self.assertIn(f4, lines)
         srv._call_tool(1, {"name": "latent_supersede", "arguments": {"supersedes": ids["R1"], "by": ids["R4"]}})
         self.assertNotIn(f1, srv._search_fact_lines([ASK_ALL], []), "来源块被取代的事实不补")
+        # 一次搜索只向向量服务请求一次：原问法和改述一起取，查正文、查事实库共用，结果和各算各的一样
+        ask = {"query": ASK_ALL, "queryVariant": KAOYAN[3][3]}
+        calls, embed = [], self.provider.embed
+        self.provider.embed = lambda texts, is_query=False: (calls.append(list(texts)), embed(texts, is_query=is_query))[1]
+        shared = srv._tool_memory_search(ask)["text"]
+        self.assertEqual(calls, [[ASK_ALL, KAOYAN[3][3]]])
+        self.assertEqual(srv.index._primed_query_vectors, {}, "用完就清，不跨次")
+        srv.index.prime_query_vectors = lambda queries: None
+        self.assertEqual(srv._tool_memory_search(ask)["text"], shared)
         srv.passive.fact_index = None
         self.assertEqual(srv._search_fact_lines([ASK_ALL], []), "", "没开事实库就什么都不加")
 

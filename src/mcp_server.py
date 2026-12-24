@@ -1425,6 +1425,14 @@ class MemoryServer:
         if record_id is not None:
             return self._read_record(record_id)
         queries = [query] + ([variant] if variant is not None else [])
+        # 云端向量一次请求就是一个网络往返：原问法、改述一起取，查正文和查事实库共用。
+        self.index.prime_query_vectors(queries)
+        try:
+            return self._search(args, query, variant, queries)
+        finally:
+            self.index.clear_primed_query_vectors()
+
+    def _search(self, args, query, variant, queries):
         top_n = int(args.get("topN", self.search_topN))
         historical = any(has_history_intent(q) for q in queries)
         results = self.index.retrieve_queries(
@@ -1531,11 +1539,15 @@ class MemoryServer:
         if not os.environ.get("LATENT_SEARCH_FACT_FLOOR"):
             from passive_facts import fact_floor
             floor = max(floor, fact_floor(facts.provider))
+        # 查正文时算过的向量直接用；两边不是同一个提供方时不能混用，由事实库自己算。
+        index = getattr(self, "index", None)
+        primed = (getattr(index, "_primed_query_vectors", None) or {}
+                  if getattr(index, "provider", None) is facts.provider else {})
         best = {}
         try:
             facts.reload_if_changed()
             for q in queries:
-                for row, score in facts.ranked(q, exclude=exclude, top=top) or []:
+                for row, score in facts.ranked(q, exclude=exclude, top=top, qv=primed.get(q)) or []:
                     if score >= floor and score > best.get(row["id"], (None, -1))[1]:
                         best[row["id"]] = (row, score)
         except Exception as exc:     # 事实库只是补充，坏了不连累正文
